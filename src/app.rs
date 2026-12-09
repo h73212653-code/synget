@@ -402,11 +402,30 @@ impl UiState {
             return;
         }
         if !self.queue.is_empty() {
-            let count = self.queue.len();
-            self.set_notice(vec![
-                Span::styled("Terminado. ".to_string(), Style::new().fg(GREEN)),
-                Span::raw(format!("{count} descarga(s) en {}", self.music_dir_label)),
-            ]);
+            // Aquí solo quedan trabajos en estados finales: el resumen no
+            // debe contar como descargas a las fallidas o canceladas (antes
+            // decía «Terminado. 1 descarga(s)» aunque no hubiera ninguna).
+            let done = self.queue.count_done();
+            let incomplete = self.queue.len() - done;
+            let mut notice = vec![Span::styled(
+                "Terminado. ".to_string(),
+                Style::new().fg(if incomplete == 0 { GREEN } else { AMBER }),
+            )];
+            if done > 0 {
+                notice.push(Span::raw(format!(
+                    "{done} descarga(s) en {}",
+                    self.music_dir_label
+                )));
+            }
+            if incomplete > 0 {
+                let texto = if done > 0 {
+                    format!(" · {incomplete} sin completar")
+                } else {
+                    format!("{incomplete} descarga(s) sin completar")
+                };
+                notice.push(Span::styled(texto, Style::new().fg(AMBER)));
+            }
+            self.set_notice(notice);
         }
     }
 
@@ -1555,6 +1574,36 @@ mod tests {
     }
 
     #[test]
+    fn el_resumen_no_cuenta_los_fallidos_como_descargas() {
+        // una completada y una fallida: el aviso distingue ambas cosas
+        let mut queue = Queue::new();
+        queue.enqueue("https://youtu.be/aaa", "");
+        queue.enqueue("https://youtu.be/bbb", "");
+        let id_a = queue.start_next().unwrap();
+        queue.set_done(id_a, "/tmp/aaa.mp3".into());
+        let id_b = queue.start_next().unwrap();
+        queue.set_error(id_b, "no encuentro «yt-dlp»".into());
+        let mut state = state_with(queue);
+        state.start_next();
+        assert_eq!(
+            state.notice_text(),
+            "Terminado. 1 descarga(s) en ~/Musica · 1 sin completar"
+        );
+
+        // solo fallidas: no se anuncia ninguna descarga en ~/Musica
+        let mut queue = Queue::new();
+        queue.enqueue("https://youtu.be/ccc", "");
+        let id = queue.start_next().unwrap();
+        queue.set_error(id, "algo se rompió".into());
+        let mut state = state_with(queue);
+        state.start_next();
+        assert_eq!(
+            state.notice_text(),
+            "Terminado. 1 descarga(s) sin completar"
+        );
+    }
+
+    #[test]
     fn resultados_y_seleccion() {
         let mut state = state_with(Queue::new());
         state.results = sample_results();
@@ -1621,10 +1670,14 @@ mod tests {
         state.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL));
         assert_eq!(state.notice_text(), "Cancelando la descarga activa…");
         // el hilo supervisor avisará del cancelamiento (como en Python, el
-        // «Terminado.» de start_next queda como aviso final)
+        // «Terminado.» de start_next queda como aviso final: sin descargas
+        // completadas, la cola solo tiene la cancelación)
         let id = state.queue.active().unwrap();
         state.apply_event(AppEvent::JobCancelled { id });
-        assert_eq!(state.notice_text(), "Terminado. 1 descarga(s) en ~/Musica");
+        assert_eq!(
+            state.notice_text(),
+            "Terminado. 1 descarga(s) sin completar"
+        );
         assert_eq!(state.queue.find(id).unwrap().status, JobStatus::Cancelled);
         // Ctrl+R la reencola
         state.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL));
@@ -1674,8 +1727,12 @@ mod tests {
         assert_eq!(state.notice_text(), "Cancelando la descarga activa…");
         state.apply_event(AppEvent::JobCancelled { id });
         assert_eq!(state.queue.find(id).unwrap().status, JobStatus::Cancelled);
-        // el aviso final lo pone start_next (no queda nada por descargar)
-        assert_eq!(state.notice_text(), "Terminado. 1 descarga(s) en ~/Musica");
+        // el aviso final lo pone start_next: una cancelación no es una
+        // descarga completada y el resumen debe decirlo
+        assert_eq!(
+            state.notice_text(),
+            "Terminado. 1 descarga(s) sin completar"
+        );
     }
 
     #[test]

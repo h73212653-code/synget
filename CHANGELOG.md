@@ -36,6 +36,10 @@ y el versionado, [SemVer](https://semver.org/lang/es/).
 
 - En macOS y otros sistemas sin `/proc`, cancelar solo señalaba a yt-dlp y
   dejaba a ffmpeg huérfano; ahora el grupo entero muere junto.
+- El resumen final ya no cuenta los trabajos fallidos o cancelados como
+  descargas completadas: si una descarga falla, el aviso dice
+  «Terminado. N descarga(s) sin completar» en vez de anunciar archivos que
+  no se bajaron.
 
 ## [2.2.0] - 2026-12-09
 

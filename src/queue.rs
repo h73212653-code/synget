@@ -106,6 +106,16 @@ impl Queue {
         self.jobs.len()
     }
 
+    /// Cuántos trabajos terminaron bien (`Done`). El resto de la cola con
+    /// estados terminales son errores o cancelaciones: el resumen final las
+    /// cuenta aparte para no anunciar descargas que no existen.
+    pub fn count_done(&self) -> usize {
+        self.jobs
+            .iter()
+            .filter(|job| job.status == JobStatus::Done)
+            .count()
+    }
+
     pub fn find(&self, id: usize) -> Option<&Job> {
         self.jobs.iter().find(|job| job.id == id)
     }
