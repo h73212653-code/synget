@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-import os
 import subprocess
-import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from rich.markup import escape
@@ -26,52 +24,9 @@ from textual.widgets import (
 )
 from textual.widgets.option_list import Option
 
-from .downloader import Downloader, Progress, SearchResult
-
-CONFIG_PATH = Path.home() / ".config" / "synget" / "config.toml"
-
-
-def load_config() -> dict:
-    config: dict = {
-        "music_dir": "~/Musica",
-        "format": "mp3",
-        "quality": "192",
-        "cookies_from_browser": "",
-    }
-    if CONFIG_PATH.exists():
-        try:
-            with CONFIG_PATH.open("rb") as handle:
-                config.update(tomllib.load(handle))
-        except (OSError, tomllib.TOMLDecodeError):
-            pass
-    if os.environ.get("SYNGET_MUSIC_DIR"):
-        config["music_dir"] = os.environ["SYNGET_MUSIC_DIR"]
-    return config
-
-
-def is_url(text: str) -> bool:
-    return text.startswith(("http://", "https://", "www.")) or "youtu.be/" in text
-
-
-def format_duration(seconds: float | None) -> str:
-    if not seconds:
-        return ""
-    minutes, secs = divmod(int(seconds), 60)
-    hours, minutes = divmod(minutes, 60)
-    if hours:
-        return f"{hours}:{minutes:02d}:{secs:02d}"
-    return f"{minutes}:{secs:02d}"
-
-
-def clean_error(exc: Exception) -> str:
-    text = str(exc).strip()
-    for prefix in ("ERROR: ", "Error: "):
-        if text.startswith(prefix):
-            text = text[len(prefix) :]
-    text = text.splitlines()[0] if text else "error desconocido"
-    if "Sign in to confirm" in text:
-        text += " · YouTube pide verificación"
-    return text[:160]
+from .downloader import DownloadCancelled, Downloader, Progress, SearchResult
+from .errors import describe_error
+from .util import format_duration, is_url
 
 
 @dataclass
@@ -79,9 +34,10 @@ class Job:
     id: int
     url: str
     title: str
-    status: str = "queued"  # queued | downloading | done | error
+    status: str = "queued"  # queued | downloading | done | error | cancelled
     path: Path | None = None
     error: str = ""
+    cancel_requested: bool = field(default=False, repr=False)
 
 
 class SearchDone(Message):
@@ -111,6 +67,12 @@ class JobFailed(Message):
         super().__init__()
         self.job_id = job_id
         self.error = error
+
+
+class JobCancelled(Message):
+    def __init__(self, job_id: int) -> None:
+        super().__init__()
+        self.job_id = job_id
 
 
 class JobRow(Vertical):
@@ -155,6 +117,9 @@ class SyngetApp(App):
         Binding("ctrl+o", "open_folder", "Carpeta"),
         Binding("ctrl+l", "focus_input", "Enlace", show=False),
         Binding("escape", "dismiss", "Limpiar", show=False),
+        Binding("ctrl+x", "cancel_active", "Cancelar", show=False),
+        Binding("ctrl+r", "retry_failed", "Reintentar", show=False),
+        Binding("ctrl+w", "clear_finished", "Limpiar cola", show=False),
     ]
 
     def __init__(
@@ -164,10 +129,11 @@ class SyngetApp(App):
         quality: str = "192",
         initial_query: str = "",
         cookies_from_browser: str = "",
+        downloader: Downloader | None = None,
     ) -> None:
         super().__init__()
         self.music_dir = music_dir
-        self.downloader = Downloader(
+        self.downloader = downloader or Downloader(
             music_dir,
             fmt=fmt,
             quality=quality,
@@ -183,7 +149,9 @@ class SyngetApp(App):
 
     def compose(self) -> ComposeResult:
         with Horizontal(id="banner"):
-            yield Static("[b #67e8f9]SYNGET[/] [#64748b]· descarga rápida[/]", id="banner-title")
+            yield Static(
+                "[b #67e8f9]SYNGET[/] [#64748b]· descarga rápida[/]", id="banner-title"
+            )
             yield Static(escape(self._short_dir()), id="banner-path")
         yield Input(
             placeholder="Pega un enlace de YouTube o escribe para buscar…",
@@ -222,9 +190,12 @@ class SyngetApp(App):
         event.input.value = ""
         parts = value.split()
         if parts and all(is_url(part) for part in parts):
-            for url in parts:
-                self._enqueue(url)
-            self._notice(f"{len(parts)} enlace(s) añadido(s) a la cola.")
+            added = sum(1 for url in parts if self._enqueue(url))
+            skipped = len(parts) - added
+            message = f"{added} enlace(s) añadido(s) a la cola."
+            if skipped:
+                message += f" {skipped} duplicado(s) ignorado(s)."
+            self._notice(message)
             return
         if is_url(value):
             self._enqueue(value)
@@ -254,7 +225,7 @@ class SyngetApp(App):
         try:
             results = self.downloader.search(query)
         except Exception as exc:  # noqa: BLE001 - se muestra al usuario
-            self.post_message(SearchDone([], clean_error(exc), seq))
+            self.post_message(SearchDone([], describe_error(exc), seq))
             return
         self.post_message(SearchDone(results, "", seq))
 
@@ -271,9 +242,7 @@ class SyngetApp(App):
             return
         for item in message.results:
             meta = " · ".join(
-                part
-                for part in (format_duration(item.duration), item.uploader)
-                if part
+                part for part in (format_duration(item.duration), item.uploader) if part
             )
             prompt = Text(item.title)
             if meta:
@@ -295,8 +264,20 @@ class SyngetApp(App):
         self.query_one("#results", OptionList).styles.display = "none"
 
     # ------------------------------------------------------------------- cola
+    # Decisión intencional: la cola descarga SIEMPRE de una en una.
+    # Es más simple, más fiable y más amable con YouTube y con el disco;
+    # además, con una sola activa el progreso se lee mejor. Paralelizar
+    # complicaría cancelaciones, reintentos y el orden de los archivos.
 
-    def _enqueue(self, url: str, title: str = "") -> None:
+    def _enqueue(self, url: str, title: str = "") -> bool:
+        """Añade un trabajo a la cola; devuelve False si es duplicado."""
+        url = url.strip()
+        if not url:
+            return False
+        for job in self.jobs.values():
+            if job.url == url and job.status in ("queued", "downloading"):
+                self._notice("[#f59e0b]Ese enlace ya está en la cola; lo ignoro.[/]")
+                return False
         job = Job(self._next_id, url, title or url)
         self._next_id += 1
         self.jobs[job.id] = job
@@ -306,6 +287,7 @@ class SyngetApp(App):
         self.call_after_refresh(queue.scroll_end, animate=False)
         self._notice(f"En cola: {escape(job.title)}")
         self._start_next()
+        return True
 
     def _start_next(self) -> None:
         if self._active is not None:
@@ -329,9 +311,12 @@ class SyngetApp(App):
             path = self.downloader.download(
                 job.url,
                 lambda progress: self.post_message(JobProgress(job_id, progress)),
+                should_cancel=lambda: job.cancel_requested,
             )
+        except DownloadCancelled:
+            self.post_message(JobCancelled(job_id))
         except Exception as exc:  # noqa: BLE001 - se muestra al usuario
-            self.post_message(JobFailed(job_id, clean_error(exc)))
+            self.post_message(JobFailed(job_id, describe_error(exc)))
         else:
             self.post_message(JobDone(job_id, path))
 
@@ -378,6 +363,20 @@ class SyngetApp(App):
         self._active = None
         self._start_next()
 
+    def on_job_cancelled(self, message: JobCancelled) -> None:
+        job = self.jobs.get(message.job_id)
+        if job is None or job.status != "downloading":
+            return
+        job.status = "cancelled"
+        job.cancel_requested = False
+        row = self.query_one(f"#job-{message.job_id}", JobRow)
+        row.remove_class("active")
+        row.add_class("error")
+        row.set_status("✗ Cancelada")
+        self._notice("Descarga cancelada.")
+        self._active = None
+        self._start_next()
+
     # ---------------------------------------------------------------- acciones
 
     def action_focus_input(self) -> None:
@@ -400,15 +399,55 @@ class SyngetApp(App):
         except OSError as exc:
             self._notice(f"[#f87171]No pude abrir la carpeta:[/] {escape(str(exc))}")
 
+    def action_cancel_active(self) -> None:
+        """Ctrl+X: cancela la descarga activa o el primer trabajo en cola."""
+        if self._active is not None:
+            job = self.jobs.get(self._active)
+            if job is not None:
+                job.cancel_requested = True
+                self._notice("Cancelando la descarga activa…")
+                return
+        for job in self.jobs.values():
+            if job.status == "queued":
+                job.status = "cancelled"
+                row = self.query_one(f"#job-{job.id}", JobRow)
+                row.add_class("error")
+                row.set_status("✗ Cancelada (no llegó a empezar)")
+                self._notice("Trabajo en cola cancelado.")
+                return
+        self._notice("No hay ninguna descarga que cancelar.")
 
-def main() -> None:
-    config = load_config()
-    music_dir = Path(str(config["music_dir"])).expanduser()
-    app = SyngetApp(
-        music_dir,
-        fmt=str(config.get("format", "mp3")),
-        quality=str(config.get("quality", "192")),
-        cookies_from_browser=str(config.get("cookies_from_browser", "")),
-    )
-    app.run()
+    def action_retry_failed(self) -> None:
+        """Ctrl+R: vuelve a encolar los trabajos fallados o cancelados."""
+        retried = 0
+        for job in self.jobs.values():
+            if job.status in ("error", "cancelled"):
+                job.status = "queued"
+                job.error = ""
+                job.cancel_requested = False
+                row = self.query_one(f"#job-{job.id}", JobRow)
+                row.remove_class("error")
+                row.set_progress(0)
+                row.set_status("En cola…")
+                retried += 1
+        if retried:
+            self._notice(f"{retried} trabajo(s) puesto(s) de nuevo en cola.")
+            self._start_next()
+        else:
+            self._notice("No hay trabajos fallados que reintentar.")
 
+    def action_clear_finished(self) -> None:
+        """Ctrl+W: quita de la cola los trabajos ya terminados."""
+        removed = 0
+        for job_id in list(self.jobs):
+            job = self.jobs[job_id]
+            if job.status in ("done", "error", "cancelled"):
+                self.query_one(f"#job-{job_id}", JobRow).remove()
+                del self.jobs[job_id]
+                removed += 1
+        if removed:
+            self._notice(f"{removed} trabajo(s) quitado(s) de la cola.")
+        else:
+            self._notice("No hay trabajos terminados que quitar.")
+        if not self.jobs:
+            self.query_one("#empty", Static).styles.display = "block"

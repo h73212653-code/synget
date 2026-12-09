@@ -1,15 +1,28 @@
 # Configuración de SYNGET
-# Copia este archivo en ~/.config/synget/config.toml y ajusta lo que quieras.
+# Copia este archivo en $XDG_CONFIG_HOME/synget/config.toml
+# (por defecto: ~/.config/synget/config.toml) y ajusta lo que quieras.
+#
+# Orden de prioridad (de menor a mayor):
+#   1. valores predeterminados de SYNGET
+#   2. este archivo
+#   3. variables de entorno SYNGET_*
+#   4. opciones de la línea de comandos (--format, --quality, --output-dir…)
 
 # Carpeta donde se guardan las canciones (SYN la lee automáticamente).
+# Las rutas relativas se resuelven respecto a donde lances synget.
 music_dir = "~/Musica"
 
 # Formato del audio: "mp3", "m4a" u "opus".
 format = "mp3"
 
-# Calidad para mp3 (kbps). "0" usa VBR de la mejor calidad.
+# Calidad para mp3 (kbps, entre 32 y 320). "0" usa VBR de la mejor calidad.
+# Para m4a: 32-320 · para opus: 32-512.
 quality = "192"
 
 # Si YouTube pide verificación, usa las cookies de tu navegador:
 # "firefox", "chrome", "chromium", "brave", "edge"… Déjalo vacío para no usarlas.
 cookies_from_browser = ""
+
+# Variables de entorno equivalentes (ganan a este archivo):
+#   SYNGET_MUSIC_DIR, SYNGET_FORMAT, SYNGET_QUALITY, SYNGET_COOKIES_FROM_BROWSER
+# Ejemplo: SYNGET_MUSIC_DIR="~/Otra" synget

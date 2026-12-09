@@ -2,13 +2,21 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable
 
 import yt_dlp
 
 AUDIO_EXTS = {".mp3", ".m4a", ".opus", ".ogg", ".flac", ".wav"}
+
+
+class DownloadCancelled(Exception):
+    """El usuario pidió cancelar esta descarga."""
+
+    def __init__(self, url: str = "") -> None:
+        super().__init__(f"descarga cancelada: {url}" if url else "descarga cancelada")
+        self.url = url
 
 
 @dataclass
@@ -105,11 +113,24 @@ class Downloader:
         return results
 
     def download(
-        self, url: str, on_progress: Callable[[Progress], None]
+        self,
+        url: str,
+        on_progress: Callable[[Progress], None],
+        should_cancel: Callable[[], bool] | None = None,
     ) -> Path:
+        """Descarga ``url`` y devuelve la ruta del archivo final.
+
+        ``should_cancel`` se comprueba en cada evento de progreso: al lanzar
+        :class:`DownloadCancelled`, yt-dlp aborta la descarga en cuanto puede.
+        """
         self.outdir.mkdir(parents=True, exist_ok=True)
 
+        def check_cancel() -> None:
+            if should_cancel is not None and should_cancel():
+                raise DownloadCancelled(url)
+
         def hook(data: dict) -> None:
+            check_cancel()
             info = data.get("info_dict") or {}
             title = info.get("title") or ""
             status = data.get("status")
@@ -130,6 +151,7 @@ class Downloader:
                 on_progress(Progress("converting", 100.0, title=title))
 
         def postprocessor_hook(data: dict) -> None:
+            check_cancel()
             info = data.get("info_dict") or {}
             title = info.get("title") or ""
             status = data.get("status")
@@ -147,6 +169,9 @@ class Downloader:
             "retries": 3,
             "fragment_retries": 3,
             "concurrent_fragment_downloads": 4,
+            # Decisión intencional: si el archivo ya existe, NO se sobrescribe
+            # ni se duplica; se da por terminada la descarga con el archivo
+            # viejo (yt-dlp lo salta y devolvemos la ruta existente).
             "overwrites": False,
             "continuedl": True,
             "progress_hooks": [hook],
@@ -180,9 +205,7 @@ class Downloader:
         candidates = [
             item
             for item in self.outdir.iterdir()
-            if item.is_file()
-            and item.stem == path.stem
-            and item.suffix.lower() in AUDIO_EXTS
+            if item.is_file() and item.stem == path.stem and item.suffix.lower() in AUDIO_EXTS
         ]
         if candidates:
             return max(candidates, key=lambda item: item.stat().st_mtime)
