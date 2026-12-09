@@ -1,8 +1,11 @@
+# Artefactos de compilación de Rust
+/target
+
+# Entornos y cachés heredados de la versión Python (por si alguien los tiene)
 .venv/
 __pycache__/
-*.pyc
+*.py[cod]
 .pytest_cache/
 .ruff_cache/
 dist/
-build/
 *.egg-info/

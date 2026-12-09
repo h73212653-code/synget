@@ -4,6 +4,9 @@ Descargador de música para el terminal. Pegas un enlace de YouTube (o buscas
 por nombre), eliges y el audio acaba en `~/Musica` en MP3 con carátula y
 etiquetas, listo para que [SYN](https://github.com/h73212653-code/syn) lo reproduzca.
 
+Desde la versión 2.0.0 está escrito en **Rust**: un solo binario, sin Python
+ni entorno virtual.
+
 ```
 ┌ SYNGET · descarga rápida                              ~/Musica ┐
 │ Pega un enlace de YouTube o escribe para buscar…              │
@@ -11,14 +14,18 @@ etiquetas, listo para que [SYN](https://github.com/h73212653-code/syn) lo reprod
 │ ● COQUETA - Fuerza Regida [Slowed + Reverb]                   │
 │   ███████████████████░░░░░  78 %   2.1 MB/s   faltan 0:04     │
 │   ✓ Baldi's Basics Song - Basics in Behavior.mp3              │
-└ ^q Salir            ^o Carpeta                                   ┘
+└ Ctrl+Q Salir · Ctrl+O Carpeta · Ctrl+X Cancelar · Ctrl+R…     ┘
 ```
 
 ## Requisitos
 
-- Python 3.11 o superior
+Para **usar** SYNGET solo necesitas:
+
 - `ffmpeg` (conversión y carátula)
-- `textual`, `yt-dlp` y `mutagen` (se instalan en el entorno virtual)
+- `yt-dlp` (si YouTube pide cookies o verificación: `--cookies-from-browser`)
+
+Para **instalarlo** desde el código también necesitas el toolchain de Rust
+([rustup](https://rustup.rs); probado con la 1.100).
 
 ## Instalación
 
@@ -27,16 +34,16 @@ cd ~/synget
 ./install.sh
 ```
 
-El script crea `.venv`, instala las dependencias y enlaza el lanzador en
-`~/.local/bin/synget`. Comprueba que `~/.local/bin` está en el `PATH`.
-Puedes ejecutarlo varias veces sin romper una instalación previa.
+El script comprueba que tengas `cargo`, `ffmpeg` y `yt-dlp`, compila en modo
+release y copia el binario a `~/.local/bin/synget`. Comprueba que
+`~/.local/bin` está en el `PATH`. Puedes ejecutarlo varias veces sin romper
+una instalación previa.
 
 Si prefieres hacerlo a mano:
 
 ```bash
-python3 -m venv .venv
-.venv/bin/pip install -r requirements.txt
-ln -s ~/synget/bin/synget ~/.local/bin/synget
+cargo build --release
+install -m 0755 target/release/synget ~/.local/bin/synget
 ```
 
 ## Uso
@@ -61,7 +68,7 @@ Opciones de la CLI:
 | `-q, --quality` | kbps (32–320 para mp3); `0` = máxima calidad |
 | `-o, --output-dir` | carpeta de destino (ignora `music_dir`) |
 | `--cookies-from-browser` | `firefox`, `chrome`… si YouTube pide verificación |
-| `--doctor` | comprueba Python, ffmpeg, configuración y permisos |
+| `--doctor` | comprueba yt-dlp, ffmpeg, configuración y permisos |
 | `-V, --version` | versión |
 
 En la interfaz:
@@ -78,6 +85,8 @@ En la interfaz:
 | `Esc` | Limpiar búsqueda |
 | `Ctrl+Q` | Salir |
 
+Todos los atajos se muestran siempre en la línea inferior de la interfaz.
+
 ## La cola
 
 Puedes pegar varios enlaces a la vez, separados por espacios o saltos de
@@ -88,8 +97,8 @@ además, con una sola descarga activa el progreso se lee mejor.
 - Si pegas un enlace que **ya está en la cola o descargándose**, se ignora
   (nada de duplicados).
 - `Ctrl+X` cancela la descarga activa en cuanto yt-dlp puede cortar la
-  conexión; `Ctrl+R` reintenta los trabajos con error o cancelados;
-  `Ctrl+W` limpia la lista de terminado.
+  conexión (mata el proceso hijo); `Ctrl+R` reintenta los trabajos con error
+  o cancelados; `Ctrl+W` limpia la lista de terminado.
 - **Si el archivo ya existe, no se vuelve a descargar ni se sobrescribe**:
   el trabajo se marca como completado con el archivo viejo. Evita duplicados
   por títulos repetidos; borra el archivo si quieres forzar una nueva copia.
@@ -119,7 +128,7 @@ Orden de prioridad, de menor a mayor:
 4. Opciones de la CLI (`--format`, `--quality`, `--output-dir`, …).
 
 Ejecuta `synget --doctor` para ver la configuración resuelta y comprobar
-Python, ffmpeg, dependencias y permisos de la carpeta de destino.
+yt-dlp, ffmpeg, la configuración y los permisos de la carpeta de destino.
 
 ## Detalles
 
@@ -127,22 +136,22 @@ Python, ffmpeg, dependencias y permisos de la carpeta de destino.
   vídeo. Para varias canciones, pega varias URLs.
 - El archivo se guarda con el título del vídeo y lleva carátula y metadatos
   incrustados (título, artista/canal).
-- Los errores se clasifican (red, ffmpeg ausente, verificación de YouTube,
+- Los errores se clasifican (red, dependencias, verificación de YouTube,
   conversión, permisos) y se muestra una pista concreta para resolverlos.
 - Si YouTube pide verificación («Sign in to confirm you're not a bot»), pon
   `cookies_from_browser = "firefox"` (o tu navegador) en la configuración.
-  Actualizar `yt-dlp` también suele resolverlo:
-  `.venv/bin/pip install -U yt-dlp`.
+  Actualizar `yt-dlp` también suele resolverlo (p. ej. `pipx upgrade yt-dlp`).
 
 ## Compatibilidad y límites
 
 - Probado en **Arch Linux** (rolling), **Ubuntu 22.04+** y **Fedora** con
-  Python 3.11–3.13 y ffmpeg 6+. En otras distribuciones debería funcionar si
-  cumples los requisitos; los bugs específicos de distro se aceptan con
-  gusto (adjunta la salida de `synget --doctor`).
-- Versiones mínimas: Python 3.11, ffmpeg 4.x (recomendado 6+), yt-dlp
-  siempre actualizado: YouTube cambia con frecuencia y una versión vieja de
-  yt-dlp puede dejar de funcionar aunque SYNGET esté perfecto.
+  ffmpeg 6+. El binario es estático en cuanto a dependencias de Python (ya
+  no hay ninguna); en otras distribuciones debería funcionar si cumples los
+  requisitos; los bugs específicos de distro se aceptan con gusto (adjunta la
+  salida de `synget --doctor`).
+- Versiones mínimas: ffmpeg 4.x (recomendado 6+), yt-dlp siempre
+  actualizado: YouTube cambia con frecuencia y una versión vieja de yt-dlp
+  puede dejar de funcionar aunque SYNGET esté perfecto.
 - La descarga y la búsqueda dependen de **yt-dlp** y de que YouTube no bloquee
   tu IP o pida verificación; SYNGET no puede prometer nada al respecto.
 - **Legal:** descarga únicamente contenido que tengas derecho a usar (propio,
@@ -152,10 +161,9 @@ Python, ffmpeg, dependencias y permisos de la carpeta de destino.
 ## Desarrollo
 
 ```bash
-./install.sh
-.venv/bin/pip install -r requirements-dev.txt
-.venv/bin/pytest          # pruebas (no tocan YouTube)
-.venv/bin/ruff check synget tests
+cargo test          # pruebas unitarias + integración (no tocan YouTube)
+cargo fmt           # formato
+cargo clippy        # lints
 ```
 
 Ver [CONTRIBUTING.md](CONTRIBUTING.md) para contribuir y

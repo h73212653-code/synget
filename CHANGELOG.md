@@ -6,6 +6,48 @@ y el versionado, [SemVer](https://semver.org/lang/es/).
 
 ## [Sin publicar]
 
+## [2.0.0] - 2026-12-09
+
+### Cambiado
+
+- **Reescritura completa en Rust**: un solo binario nativo (ratatui +
+  crossterm para la interfaz, clap para la CLI), sin Python, sin entorno
+  virtual y sin dependencias en tiempo de ejecución salvo `ffmpeg` y
+  `yt-dlp`. Comportamiento e interfaz idénticos a 1.1.0: misma paleta, mismos
+  atajos, mismos mensajes, misma política de descarga serial y de
+  «no sobrescribir archivos existentes».
+- La CLI pasa de argparse a clap (misma interfaz de usuario): `--format/-f`,
+  `--quality/-q`, `--output-dir/-o`, `--cookies-from-browser`, `--version/-V`,
+  `--doctor` y los mismos códigos de salida (2 configuración, 1 fallos,
+  130 interrupción). `--format` inválido se rechaza al parsear, listando los
+  valores posibles.
+- En la TUI, Ctrl+C también sale (en modo raw el SIGINT no llega como tal).
+- El pie de la interfaz muestra **todos** los atajos siempre (antes algunos
+  se ocultaban), para que la interfaz sea autodescritiva.
+- `install.sh` compila con `cargo build --release` y copia el binario a
+  `~/.local/bin`; ya no crea un venv. Avisa si faltan `cargo`, `ffmpeg` o
+  `yt-dlp`, con pistas por distribución.
+- `synget --doctor` comprueba yt-dlp y ffmpeg (ya no hay check de Python).
+
+### Añadido
+
+- Suite de pruebas portada y ampliada: ~70 pruebas unitarias por módulo
+  (configuración, cola, downloader, errores, CLI, utilidades y la TUI con su
+  bucle de eventos simulado) más una prueba de integración real contra un
+  servidor HTTP local (descarga → conversión → sin duplicados). Ninguna toca
+  YouTube.
+- Prueba de humo de instalación (`tests/install_smoke.sh`) adaptada al
+  binario de Rust.
+- CI con GitHub Actions: `cargo fmt --check`, `cargo clippy -D warnings`,
+  `cargo test` e instalación desde cero.
+
+### Quitado
+
+- Las dependencias Python (`textual`, `mutagen`, `yt-dlp` como paquete del
+  venv), `pyproject.toml`, `requirements*.txt`, el lanzador `bin/synget` y la
+  carpeta `synget/`. La documentación de compatibilidad y avisos legales se
+  mantiene en el README.
+
 ## [1.1.0] - 2026-12-09
 
 ### Añadido
