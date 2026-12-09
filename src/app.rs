@@ -7,6 +7,8 @@
 //! - `Ctrl+Q` salir · `Ctrl+O` abrir la carpeta · `Ctrl+L` volver al enlace
 //! - `Esc` limpiar la entrada y los resultados
 //! - `Ctrl+X` cancelar · `Ctrl+R` reintentar · `Ctrl+W` limpiar la cola
+//! - Edición tipo readline: `Ctrl+A`/`Ctrl+E` (inicio/fin), `Ctrl+K`/`Ctrl+U`
+//!   (borrar hasta el fin/principio), `Alt+B`/`Alt+F` (saltar palabras)
 //!
 //! Arquitectura de hilos: el bucle principal dibuja y lee teclas; un hilo
 //! «supervisor» ejecuta las descargas de una en una (política serial) y hilos
@@ -23,7 +25,10 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use crossterm::cursor::{Hide, Show};
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
+    KeyModifiers,
+};
 use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
@@ -149,6 +154,47 @@ pub fn clean_whitespace(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Deja el texto pegado apto para la caja de entrada: fuera las secuencias
+/// de escape (colores ANSI, mover cursor…) y los caracteres de control; los
+/// saltos de línea, tabs y espacios repetidos se convierten en un espacio
+/// simple, para no romper la línea única de la interfaz.
+pub fn sanitize_paste(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut pending_space = false;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            // Secuencia de escape: CSI (ESC [ … terminador «@»-«~») o escape
+            // simple de dos caracteres. No deja rastro: no añade espacios.
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                for c2 in chars.by_ref() {
+                    if ('\u{40}'..='\u{7e}').contains(&c2) {
+                        break;
+                    }
+                }
+            } else {
+                chars.next();
+            }
+            continue;
+        }
+        if c.is_control() || c == ' ' {
+            // Saltos, tabs y espacios se aplastan a un solo espacio (ninguno
+            // al principio ni al final).
+            if !out.is_empty() {
+                pending_space = true;
+            }
+            continue;
+        }
+        if pending_space {
+            out.push(' ');
+            pending_space = false;
+        }
+        out.push(c);
+    }
+    out
+}
+
 fn file_name_of(path: &Option<PathBuf>) -> String {
     path.as_ref()
         .and_then(|path| path.file_name())
@@ -185,6 +231,13 @@ impl UiState {
         self.cursor += 1;
     }
 
+    /// Inserta texto (pegado saneado) en la posición del cursor.
+    fn insert_str(&mut self, text: &str) {
+        let index = self.byte_index();
+        self.input.insert_str(index, text);
+        self.cursor += text.chars().count();
+    }
+
     fn backspace(&mut self) {
         if self.cursor == 0 {
             return;
@@ -213,6 +266,26 @@ impl UiState {
         self.input.drain(start..start + next);
     }
 
+    /// Ctrl+K: borra desde el cursor hasta el final (readline `kill-line`).
+    fn delete_to_end(&mut self) {
+        let total = self.input.chars().count();
+        if self.cursor >= total {
+            return;
+        }
+        let start = self.byte_index();
+        self.input.drain(start..);
+    }
+
+    /// Ctrl+U: borra desde el principio hasta el cursor.
+    fn delete_to_start(&mut self) {
+        if self.cursor == 0 {
+            return;
+        }
+        let start = self.byte_index();
+        self.input.drain(..start);
+        self.cursor = 0;
+    }
+
     fn move_cursor_left(&mut self) {
         self.cursor = self.cursor.saturating_sub(1);
     }
@@ -231,6 +304,38 @@ impl UiState {
     fn move_cursor_end(&mut self) {
         self.cursor = self.input.chars().count();
     }
+
+    /// Alt+B: salta a principio de la palabra anterior (readline `M-b`).
+    fn move_cursor_word_left(&mut self) {
+        let chars: Vec<char> = self.input.chars().collect();
+        let mut cursor = self.cursor.min(chars.len());
+        while cursor > 0 && !is_word_char(chars[cursor - 1]) {
+            cursor -= 1;
+        }
+        while cursor > 0 && is_word_char(chars[cursor - 1]) {
+            cursor -= 1;
+        }
+        self.cursor = cursor;
+    }
+
+    /// Alt+F: salta al final de la palabra siguiente (readline `M-f`).
+    fn move_cursor_word_right(&mut self) {
+        let chars: Vec<char> = self.input.chars().collect();
+        let total = chars.len();
+        let mut cursor = self.cursor.min(total);
+        while cursor < total && !is_word_char(chars[cursor]) {
+            cursor += 1;
+        }
+        while cursor < total && is_word_char(chars[cursor]) {
+            cursor += 1;
+        }
+        self.cursor = cursor;
+    }
+}
+
+/// ¿Cuenta como carácter de palabra para los saltos de Alt+B/Alt+F?
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
 }
 
 impl UiState {
@@ -322,6 +427,41 @@ impl UiState {
             return;
         }
         self.start_search(&value);
+    }
+
+    /// Pegado entrecomillado (el terminal manda el texto de una vez): si todo
+    /// lo pegado son enlaces, se encolan directamente; si no, el texto se
+    /// inserta limpio en la posición del cursor.
+    fn handle_paste(&mut self, text: &str) {
+        let clean = sanitize_paste(text);
+        if clean.trim().is_empty() {
+            return;
+        }
+        let parts: Vec<&str> = clean.split_whitespace().collect();
+        if parts.iter().all(|part| is_url(part)) {
+            let mut added = 0;
+            let mut skipped = 0;
+            for url in parts {
+                if self.enqueue(url, "") {
+                    added += 1;
+                } else {
+                    skipped += 1;
+                }
+            }
+            let mut message = format!("{added} enlace(s) pegado(s) a la cola.");
+            if skipped > 0 {
+                message.push_str(&format!(" {skipped} duplicado(s) ignorado(s)."));
+            }
+            self.set_notice(plain_notice(&message));
+            return;
+        }
+        // Texto normal: se inserta donde está el cursor (si la lista de
+        // resultados tiene el foco, se vuelve primero a la caja de entrada).
+        if self.focus == Focus::Results {
+            self.hide_results();
+            self.focus = Focus::Input;
+        }
+        self.insert_str(&clean);
     }
 
     fn start_search(&mut self, query: &str) {
@@ -568,12 +708,24 @@ impl UiState {
             _ => {}
         }
         if alt {
+            // Alt+B / Alt+F: saltar palabras (solo en la caja de entrada).
+            if self.focus == Focus::Input {
+                match key.code {
+                    KeyCode::Char('b') => self.move_cursor_word_left(),
+                    KeyCode::Char('f') => self.move_cursor_word_right(),
+                    _ => {}
+                }
+            }
             return;
         }
 
         match self.focus {
             Focus::Input => match key.code {
                 KeyCode::Enter => self.submit_input(),
+                KeyCode::Char('a') if ctrl => self.move_cursor_home(),
+                KeyCode::Char('e') if ctrl => self.move_cursor_end(),
+                KeyCode::Char('k') if ctrl => self.delete_to_end(),
+                KeyCode::Char('u') if ctrl => self.delete_to_start(),
                 KeyCode::Char(c) => self.insert_char(c),
                 KeyCode::Backspace => self.backspace(),
                 KeyCode::Delete => self.delete_forward(),
@@ -701,16 +853,37 @@ impl UiState {
         } else {
             let chars: Vec<char> = self.input.chars().collect();
             let cursor = self.cursor.min(chars.len());
-            let before: String = chars[..cursor].iter().collect();
-            let after: String = chars[cursor..].iter().collect();
+            // La caja se desplaza horizontalmente: el cursor siempre queda
+            // visible (con margen para su bloque) y «…» avisa de texto
+            // oculto a la izquierda.
+            let avail = width.saturating_sub(4); // prompt «  > »
+            let mut start = 0;
+            let mut span = avail;
+            if cursor + 1 > avail {
+                start = cursor + 1 - avail;
+                if avail > 1 {
+                    span = avail - 1; // un carácter para «…»
+                    start = cursor + 1 - span;
+                }
+            }
+            let start = start.min(chars.len());
+            let end = (start + span).min(chars.len());
+            if start > 0 {
+                spans.push(Span::styled("…".to_string(), Style::new().fg(DIM)));
+            }
+            let visible: Vec<char> = chars[start..end].to_vec();
+            let rel = cursor.saturating_sub(start).min(visible.len());
             if self.focus == Focus::Input {
+                let before: String = visible[..rel].iter().collect();
+                let ch = visible.get(rel).copied().unwrap_or(' ');
+                // tras el bloque del cursor: el resto (sin repetirlo)
+                let after: String = visible[(rel + 1).min(visible.len())..].iter().collect();
                 spans.push(Span::styled(before, Style::new().fg(TEXT)));
-                let ch = chars.get(cursor).copied().unwrap_or(' ');
                 spans.push(Span::styled(ch.to_string(), Style::new().bg(CYAN).fg(BG)));
                 spans.push(Span::styled(after, Style::new().fg(TEXT)));
             } else {
                 spans.push(Span::styled(
-                    format!("{before}{after}"),
+                    visible.iter().collect::<String>(),
                     Style::new().fg(TEXT),
                 ));
             }
@@ -823,7 +996,7 @@ impl UiState {
         vec![title_line, bar_line, status_line]
     }
 
-    fn footer_line(&self, width: usize) -> Line<'static> {
+    fn footer_lines(&self, width: usize) -> Vec<Line<'static>> {
         let bindings = [
             ("Ctrl+Q", "Salir"),
             ("Ctrl+O", "Carpeta"),
@@ -850,7 +1023,32 @@ impl UiState {
                 Style::new().bg(PANEL).fg(MUTED),
             ));
         }
-        truncate_spans(spans, width)
+        let actions = truncate_spans(spans, width);
+
+        // Segunda línea: la edición tipo readline, para que sea visible
+        // siempre (antes solo estaba documentada en el README).
+        let editing = [
+            ("Ctrl+A/E", "inicio/fin"),
+            ("Ctrl+K/U", "cortar"),
+            ("Alt+B/F", "palabra"),
+        ];
+        let mut spans = vec![Span::styled("  ".to_string(), Style::new().bg(PANEL))];
+        for (index, (keys, description)) in editing.iter().enumerate() {
+            if index > 0 {
+                spans.push(Span::styled("   ".to_string(), Style::new().bg(PANEL)));
+            }
+            spans.push(Span::styled(
+                keys.to_string(),
+                Style::new().bg(PANEL).fg(CYAN).add_modifier(Modifier::BOLD),
+            ));
+            spans.push(Span::styled(
+                format!(" {description}"),
+                Style::new().bg(PANEL).fg(DIM),
+            ));
+        }
+        let editing = truncate_spans(spans, width);
+
+        vec![actions, editing]
     }
 
     /// Construye la pantalla completa como líneas de texto.
@@ -868,7 +1066,7 @@ impl UiState {
         lines.push(Line::raw(""));
 
         // La cola usa el espacio restante; si desborda, se muestra el final.
-        let budget = height.saturating_sub(lines.len() + 1); // +1: footer
+        let budget = height.saturating_sub(lines.len() + 2); // +2: dos líneas de pie
         let jobs = self.queue.jobs();
         if jobs.is_empty() {
             lines.push(centered("Aún no hay descargas.", width));
@@ -894,12 +1092,12 @@ impl UiState {
             }
         }
 
-        // Rellena hasta dejar el footer en la última línea.
-        let filler = height.saturating_sub(lines.len() + 1);
+        // Rellena hasta dejar el pie (dos líneas) al final.
+        let filler = height.saturating_sub(lines.len() + 2);
         for _ in 0..filler {
             lines.push(Line::raw(""));
         }
-        lines.push(self.footer_line(width));
+        lines.extend(self.footer_lines(width));
         lines.truncate(height);
         lines
     }
@@ -921,10 +1119,12 @@ fn event_loop(
             .context("no pude dibujar la interfaz")?;
 
         if event::poll(Duration::from_millis(200)).context("no pude leer el teclado")? {
-            if let Event::Key(key) = event::read()? {
-                if key.kind == KeyEventKind::Press {
+            match event::read()? {
+                Event::Key(key) if key.kind == KeyEventKind::Press => {
                     state.handle_key(key);
                 }
+                Event::Paste(text) => state.handle_paste(&text),
+                _ => {}
             }
         }
         while let Ok(app_event) = state.event_rx.try_recv() {
@@ -975,8 +1175,13 @@ pub fn run(config: &Config, initial_query: &str) -> Result<()> {
     });
 
     enable_raw_mode().context("no pude activar el modo raw del terminal")?;
-    execute!(io::stdout(), EnterAlternateScreen, Hide)
-        .context("no pude entrar en la pantalla alternativa")?;
+    execute!(
+        io::stdout(),
+        EnterAlternateScreen,
+        Hide,
+        EnableBracketedPaste
+    )
+    .context("no pude entrar en la pantalla alternativa")?;
     let outcome = (|| -> Result<()> {
         let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))
             .context("no pude crear el terminal")?;
@@ -1005,7 +1210,12 @@ pub fn run(config: &Config, initial_query: &str) -> Result<()> {
     })();
 
     // El terminal vuelve a la normalidad pase lo que pase.
-    let _ = execute!(io::stdout(), LeaveAlternateScreen, Show);
+    let _ = execute!(
+        io::stdout(),
+        DisableBracketedPaste,
+        LeaveAlternateScreen,
+        Show
+    );
     let _ = disable_raw_mode();
     outcome
 }
@@ -1407,5 +1617,143 @@ mod tests {
         let state = state_with(queue);
         let job = state.queue.find(id).unwrap();
         assert_eq!(status_text(&state, job), "✓ cancion.mp3");
+    }
+
+    #[test]
+    fn edicion_readline_con_teclas() {
+        let mut state = state_with(Queue::new());
+        for c in "hola mundo".chars() {
+            state.insert_char(c);
+        }
+        // Ctrl+A → inicio; Ctrl+E → final
+        state.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        assert_eq!(state.cursor, 0);
+        state.handle_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL));
+        assert_eq!(state.cursor, 10);
+        // Alt+B → principio de la palabra anterior; Alt+F → final de la siguiente
+        state.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::ALT));
+        assert_eq!(state.cursor, 5); // antes de «mundo»
+        state.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::ALT));
+        assert_eq!(state.cursor, 10); // tras «mundo»
+                                      // Ctrl+K corta hasta el final (cursor tras «hola»)
+        state.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        state.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::ALT));
+        // Alt+F desde el inicio llega al final de «hola» (índice 4)
+        assert_eq!(state.cursor, 4);
+        state.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        state.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL));
+        assert_eq!(state.input, "hola ");
+        assert_eq!(state.cursor, 5);
+        // Ctrl+U borra hasta el principio
+        state.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        assert_eq!(state.input, "");
+        assert_eq!(state.cursor, 0);
+    }
+
+    #[test]
+    fn saltos_de_palabra_en_una_url() {
+        let mut state = state_with(Queue::new());
+        let url = "https://youtu.be/abc";
+        for c in url.chars() {
+            state.insert_char(c);
+        }
+        // desde el final: Alt+B salta la palabra «abc» entera
+        state.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::ALT));
+        assert_eq!(state.cursor, 17); // inicio de «abc»
+        state.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::ALT));
+        assert_eq!(state.cursor, url.chars().count()); // de vuelta al final
+                                                       // bordes: Alt+B en el principio no revienta
+        state.move_cursor_home();
+        state.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::ALT));
+        assert_eq!(state.cursor, 0);
+    }
+
+    #[test]
+    fn saneado_de_pegado() {
+        // secuencias ANSI fuera, saltos de línea y tabs → espacios simples
+        assert_eq!(
+            sanitize_paste("lo\u{1b}[31mfi\u{1b}[0m\nhip hop"),
+            "lofi hip hop"
+        );
+        assert_eq!(sanitize_paste("a\tb\r\nc"), "a b c");
+        // espacios repetidos alrededor de un salto colapsan a uno
+        assert_eq!(sanitize_paste("a \n b"), "a b");
+        // sin texto: vacío
+        assert_eq!(sanitize_paste("\u{1b}[2J"), "");
+        // texto normal intacto
+        assert_eq!(sanitize_paste("búscralo"), "búscralo");
+    }
+
+    #[test]
+    fn pegar_enlaces_la_encola_directamente() {
+        let mut state = state_with(Queue::new());
+        state.handle_paste("https://youtu.be/aaa\nhttps://youtu.be/bbb\n");
+        assert_eq!(state.input, "");
+        assert_eq!(state.notice_text(), "2 enlace(s) pegado(s) a la cola.");
+        assert_eq!(state.queue.len(), 2);
+        // duplicados dentro del propio pegado
+        state.handle_paste("https://youtu.be/aaa https://youtu.be/ccc");
+        assert_eq!(
+            state.notice_text(),
+            "1 enlace(s) pegado(s) a la cola. 1 duplicado(s) ignorado(s)."
+        );
+        assert_eq!(state.queue.len(), 3);
+    }
+
+    #[test]
+    fn pegar_texto_se_inserta_limpio() {
+        let mut state = state_with(Queue::new());
+        state.handle_paste("lofi \u{1b}[1mhip hop");
+        assert_eq!(state.input, "lofi hip hop");
+        // un pegado sin texto útil no toca nada
+        state.notice = plain_notice("previo");
+        state.handle_paste("\u{1b}[2J");
+        assert_eq!(state.notice_text(), "previo");
+        // con la lista de resultados enfocada, se vuelve a la caja de entrada
+        state.results = sample_results();
+        state.results_visible = true;
+        state.focus = Focus::Results;
+        state.handle_paste("mas busca");
+        assert!(!state.results_visible);
+        assert_eq!(state.focus, Focus::Input);
+        assert_eq!(state.input, "lofi hip hopmas busca");
+    }
+
+    #[test]
+    fn la_entrada_se_desplaza_con_el_cursor() {
+        let mut state = state_with(Queue::new());
+        // texto largo con el cursor al final: «…» a la izquierda y todo cabe
+        state.input = "https://youtu.be/".repeat(5);
+        state.move_cursor_end();
+        let line = state.input_line(40);
+        let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(text.starts_with("  > …"), "indicador de scroll: {text}");
+        assert!(text.chars().count() <= 40, "demasiado ancho: {text}");
+        // el bloque del cursor se dibuja dentro de la línea
+        let bloques = line
+            .spans
+            .iter()
+            .filter(|s| s.style.bg == Some(CYAN))
+            .count();
+        assert_eq!(bloques, 1, "el cursor debe quedar visible: {text}");
+        // texto corto: todo visible y sin indicador
+        state.input = "hola".to_string();
+        state.cursor = 2;
+        let line = state.input_line(40);
+        let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(text, "  > hola");
+    }
+
+    #[test]
+    fn pie_muestra_los_atajos_de_edicion() {
+        let state = state_with(Queue::new());
+        let lines = state.footer_lines(80);
+        assert_eq!(lines.len(), 2);
+        let second: String = lines[1].spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(second.contains("Ctrl+A/E"));
+        assert!(second.contains("Ctrl+K/U"));
+        assert!(second.contains("Alt+B/F"));
+        let first: String = lines[0].spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(first.contains("Ctrl+Q"));
     }
 }

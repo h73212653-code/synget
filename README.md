@@ -56,6 +56,7 @@ synget URL1 URL2 URL3           # varias descargas seguidas
 synget -f opus -q 128 URL       # formato y calidad concretos
 synget -o ~/Otra\ carpeta URL   # otra carpeta de destino
 synget --doctor                 # diagnostica tu entorno
+synget --generate-completion bash   # script de completado para tu shell
 synget --version                # versión instalada
 synget --help                   # ayuda completa
 ```
@@ -69,6 +70,7 @@ Opciones de la CLI:
 | `-o, --output-dir` | carpeta de destino (ignora `music_dir`) |
 | `--cookies-from-browser` | `firefox`, `chrome`… si YouTube pide verificación |
 | `--doctor` | comprueba yt-dlp, ffmpeg, configuración y permisos |
+| `--generate-completion` | vuelca el script de completado (`bash`, `zsh`, `fish`, `powershell`, `elvish`) |
 | `-V, --version` | versión |
 
 En la interfaz:
@@ -85,7 +87,20 @@ En la interfaz:
 | `Esc` | Limpiar búsqueda |
 | `Ctrl+Q` | Salir |
 
-Todos los atajos se muestran siempre en la línea inferior de la interfaz.
+Edición tipo readline en la caja de entrada:
+
+| Tecla | Acción |
+| :--- | :--- |
+| `Ctrl+A` / `Ctrl+E` | Ir al inicio / al final |
+| `Alt+B` / `Alt+F` | Saltar a la palabra anterior / siguiente |
+| `Ctrl+K` | Cortar hasta el final |
+| `Ctrl+U` | Borrar hasta el principio |
+
+Todos los atajos se muestran siempre en el pie de la interfaz (dos líneas).
+
+Al pegar (Ctrl+V y la pegadura del terminal), SYNGET usa *bracketed paste*:
+si lo pegado son enlaces, se encolan directamente sin pulsar Enter; si es
+otro texto, se inserta limpio (sin caracteres de control ni secuencias ANSI).
 
 ## La cola
 

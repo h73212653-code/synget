@@ -6,6 +6,33 @@ y el versionado, [SemVer](https://semver.org/lang/es/).
 
 ## [Sin publicar]
 
+## [2.1.0] - 2026-12-09
+
+### Añadido
+
+- Edición tipo readline en la caja de entrada: `Ctrl+A`/`Ctrl+E` (inicio/fin),
+  `Ctrl+K`/`Ctrl+U` (cortar hasta el final/principio) y `Alt+B`/`Alt+F`
+  (saltar de palabra). La caja se desplaza horizontalmente para que el cursor
+  siempre sea visible (con «…» indicando texto oculto a la izquierda).
+- Pegado inteligente (*bracketed paste*): al pegar una lista de enlaces se
+  encolan directamente sin pulsar Enter; el resto de textos se inserta limpio
+  (fuera las secuencias ANSI y los caracteres de control; saltos de línea y
+  tabs se convierten en espacios simples).
+- Completado de shell: `synget --generate-completion bash|zsh|fish|…` vuelca
+  el script generado por clap.
+- El pie de la interfaz pasa a dos líneas: además de las acciones, muestra
+  siempre los atajos de edición.
+
+### Cambiado
+
+- Build de release más pequeño: LTO completo, una sola unidad de códigogen
+  (~25 % menos de tamaño: 1.9 MB → 1.4 MB) y `panic = "abort"`.
+
+### Corregido
+
+- La caja de entrada repetía el carácter bajo el cursor al dibujarlo (el
+  bloque del cursor se pintaba dos veces en textos con el cursor a la mitad).
+
 ## [2.0.0] - 2026-12-09
 
 ### Cambiado

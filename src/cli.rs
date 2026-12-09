@@ -7,7 +7,8 @@ use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use clap::{builder::PossibleValuesParser, ArgAction, Parser};
+use clap::{builder::PossibleValuesParser, ArgAction, CommandFactory, Parser};
+use clap_complete::{generate, Shell};
 
 use crate::config::{self, CliOverrides, SUPPORTED_FORMATS};
 use crate::doctor;
@@ -22,6 +23,7 @@ ejemplos:
   synget URL1 URL2 URL3           varias descargas seguidas
   synget -f opus -q 128 URL       descarga en opus a 128 kbps
   synget --doctor                 comprueba tu entorno y la configuración
+  synget --generate-completion bash   completado para tu shell
 
 configuración: $XDG_CONFIG_HOME/synget/config.toml
 (o ~/.config/synget/config.toml); orden de prioridad:
@@ -63,6 +65,10 @@ struct Cli {
     /// comprueba yt-dlp, ffmpeg, configuración y permisos, y sal
     #[arg(long = "doctor", action = ArgAction::SetTrue)]
     doctor: bool,
+
+    /// vuelca el script de completado para tu shell y sal (bash, zsh, fish…)
+    #[arg(long = "generate-completion", value_name = "SHELL")]
+    generate_completion: Option<Shell>,
 }
 
 /// Bandera global de cancelación con Ctrl+C (solo modo descarga directa).
@@ -172,6 +178,13 @@ pub fn main() -> i32 {
     // `--format` inválido ya lo rechaza el value_parser de clap (salida 2).
     let cli = Cli::parse();
 
+    // El completado no necesita configuración: se atiende primero.
+    if let Some(shell) = cli.generate_completion {
+        let mut stdout = std::io::stdout().lock();
+        generate(shell, &mut Cli::command(), "synget", &mut stdout);
+        return 0;
+    }
+
     if cli.doctor {
         return doctor::run();
     }
@@ -278,5 +291,21 @@ mod tests {
         let cli = Cli::try_parse_from(["synget"]).unwrap();
         assert!(cli.query.is_empty());
         assert!(!cli.doctor);
+    }
+
+    #[test]
+    fn generador_de_completado() {
+        // las shells conocidas se parsean…
+        let cli = Cli::try_parse_from(["synget", "--generate-completion", "bash"]).unwrap();
+        assert_eq!(cli.generate_completion, Some(Shell::Bash));
+        let cli = Cli::try_parse_from(["synget", "--generate-completion", "zsh"]).unwrap();
+        assert_eq!(cli.generate_completion, Some(Shell::Zsh));
+        // …y cualquier otra se rechaza al parsear (salida 2)
+        assert!(Cli::try_parse_from(["synget", "--generate-completion", "tcsh"]).is_err());
+        // el script generado menciona el binario
+        let mut out: Vec<u8> = Vec::new();
+        generate(Shell::Bash, &mut Cli::command(), "synget", &mut out);
+        let script = String::from_utf8(out).expect("script UTF-8");
+        assert!(script.contains("synget"));
     }
 }
