@@ -17,6 +17,18 @@ trap 'rm -rf "$WORK"' EXIT
 FAKE_HOME="$WORK/home"
 mkdir -p "$FAKE_HOME/.local/bin"
 
+# El HOME temporal evita ensuciar el home real, pero los shims de rustup
+# buscan la toolchain bajo $HOME: con un HOME falsificado «cargo» falla con
+# «no default is configured» (visto en CI de GitHub). Se conservan
+# RUSTUP_HOME/CARGO_HOME explícitos para que la compilación funcione igual.
+REAL_HOME="$HOME"
+if [ -z "${RUSTUP_HOME:-}" ] && command -v rustup >/dev/null 2>&1; then
+    RUSTUP_HOME="$(rustup show home 2>/dev/null || true)"
+fi
+RUSTUP_HOME="${RUSTUP_HOME:-$REAL_HOME/.rustup}"
+CARGO_HOME="${CARGO_HOME:-$REAL_HOME/.cargo}"
+export RUSTUP_HOME CARGO_HOME
+
 echo "== 1. instalación limpia =="
 HOME="$FAKE_HOME" bash "$REPO/install.sh"
 
