@@ -5,8 +5,9 @@
 //! yt-dlp real (descarga → conversión con ffmpeg → ruta final) y la política
 //! de «no sobrescribir» en la segunda pasada.
 //!
-//! Si `yt-dlp` o `ffmpeg` no están en PATH, la prueba se salta (el CI de
-//! GitHub los trae preinstalados).
+//! Si `yt-dlp` o `ffmpeg` no están en PATH, la prueba se salta en desarrollo
+//! local; en CI (entorno `CI`) falla, porque el workflow los instala
+//! explícitamente y una prueba saltada en secreto engañaría a todos.
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -88,10 +89,16 @@ fn spawn_server(body: Vec<u8>) -> std::net::SocketAddr {
 #[test]
 fn descarga_conversión_y_sin_duplicados() {
     if !yt_dlp_available() {
+        if std::env::var_os("CI").is_some() {
+            panic!("yt-dlp no está en PATH: el CI debe instalarlo (ci.yml)");
+        }
         eprintln!("AVISO: yt-dlp no está en PATH; me salto la prueba de integración");
         return;
     }
     if !ffmpeg_available() {
+        if std::env::var_os("CI").is_some() {
+            panic!("ffmpeg no está en PATH: el CI debe instalarlo (ci.yml)");
+        }
         eprintln!("AVISO: ffmpeg no está en PATH; me salto la prueba de integración");
         return;
     }
