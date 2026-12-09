@@ -1587,7 +1587,7 @@ dependencies = [
 
 [[package]]
 name = "synget"
-version = "2.2.0"
+version = "2.3.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1600,6 +1600,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "toml",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

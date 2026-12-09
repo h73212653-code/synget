@@ -1,6 +1,6 @@
 [package]
 name = "synget"
-version = "2.2.0"
+version = "2.3.0"
 edition = "2021"
 description = "SYNGET · descarga música de YouTube al terminal"
 license = "MIT"
@@ -23,9 +23,17 @@ toml = "1.2.3"
 tempfile = "3.27.0"
 
 [target.'cfg(unix)'.dependencies]
-# killpg: al cancelar o pausar matamos el grupo entero (yt-dlp + ffmpeg)
+# killpg: al cancelar o pausar señalamos el grupo entero (yt-dlp + ffmpeg)
 # para no dejar procesos huérfanos.
 libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+# Job Objects: el hijo vive en un «trabajo» que se cierra (y lo mata todo)
+# al cancelar o al morir SYNGET. Sin huérfanos tampoco en Windows.
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_JobObjects",
+] }
 
 [profile.release]
 # Binario más pequeño y rápido: LTO completo, una sola unidad de código y

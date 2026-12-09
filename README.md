@@ -29,6 +29,23 @@ Para **instalarlo** desde el código también necesitas el toolchain de Rust
 
 ## Instalación
 
+**Binarios oficiales** (recomendado): descarga el archivo de tu plataforma
+del [release más reciente](https://github.com/h73212653-code/synget/releases)
+(`synget-<versión>-<target>.tar.gz` o `.zip`) y copia el binario a tu `PATH`:
+
+```bash
+tar xzf synget-2.3.0-x86_64-unknown-linux-gnu.tar.gz
+install -m 0755 synget-2.3.0-x86_64-unknown-linux-gnu ~/.local/bin/synget
+```
+
+Cada release trae `SHA256SUMS.txt` (verificación con `sha256sum -c`) y
+atestaciones de procedencia de GitHub
+(`gh attestation verify <archivo> --owner h73212653-code`). La matriz de
+plataformas, dependencias y política de mantenimiento está en
+[SUPPORT.md](SUPPORT.md).
+
+**Desde el código** (necesita Rust, probado con la 1.100):
+
 ```bash
 cd ~/synget
 ./install.sh
@@ -80,7 +97,7 @@ En la interfaz:
 | `Enter` | Buscar, o descargar el enlace pegado |
 | `Enter` en un resultado | Añadirlo a la cola |
 | `Ctrl+X` | Cancelar la descarga activa (o el trabajo en cola) |
-| `Ctrl+P` | Pausar / reanudar la descarga activa |
+| `Ctrl+P` | Pausar / reanudar la descarga activa (solo unix; en Windows no hay parada de procesos) |
 | `Ctrl+R` | Reintentar los trabajos fallados o cancelados |
 | `Ctrl+W` | Quitar de la cola los trabajos ya terminados |
 | `Ctrl+O` | Abrir la carpeta de música |

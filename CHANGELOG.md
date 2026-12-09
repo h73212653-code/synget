@@ -6,6 +6,37 @@ y el versionado, [SemVer](https://semver.org/lang/es/).
 
 ## [Sin publicar]
 
+## [2.3.0] - 2026-12-09
+
+### Añadido
+
+- **Binarios oficiales multiarquitectura**: cada release publica Linux
+  x86_64 y ARM64, macOS x86_64 y ARM64, y Windows x86_64 (`.tar.gz` / `.zip`)
+  con `SHA256SUMS.txt` y atestaciones de procedencia de GitHub
+  (`gh attestation verify <archivo> --owner h73212653-code`).
+- **`SUPPORT.md`**: matriz de plataformas y funcionalidades por sistema,
+  dependencias mínimas, verificación de binarios y política de
+  mantenimiento (versiones soportadas, rollback, seguridad, contribución).
+- Workflow `release.yml`: al empujar un tag `v*` compila los cinco targets,
+  los empaqueta, los firma y adjunta los archivos al release del tag con las
+  notas tomadas del CHANGELOG.
+
+### Cambiado
+
+- **Control de procesos portable** (`process_ctl`): cada descarga se lanza en
+  su propio grupo de procesos (unix: `process_group` + `killpg`) o en su
+  propio *job object* (Windows: `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`). La
+  pausa y la cancelación ya **no leen `/proc`** ni rastrean el árbol a mano:
+  las señales caen sobre el grupo completo en Linux, macOS y BSD.
+- En Windows la pausa queda explícitamente fuera (`Ctrl+P` avisa y sugiere
+  cancelar): no existe señal de parada de procesos. La cancelación sí mata
+  el árbol garantizado.
+
+### Corregido
+
+- En macOS y otros sistemas sin `/proc`, cancelar solo señalaba a yt-dlp y
+  dejaba a ffmpeg huérfano; ahora el grupo entero muere junto.
+
 ## [2.2.0] - 2026-12-09
 
 ### Añadido

@@ -7,17 +7,17 @@
 //! - `--exec after_move:echo SYNGET_PATH=%(filepath)q` emite la ruta final
 //!   del archivo (también cuando yt-dlp se salta una descarga ya hecha).
 //!
-//! La cancelación (`Ctrl+X`) mata el árbol entero (yt-dlp + ffmpeg): es lo
+//! La cancelación (`Ctrl+X`) mata el grupo entero (yt-dlp + ffmpeg): es lo
 //! más fiable porque yt-dlp puede estar en plena conversión. La pausa
-//! (`Ctrl+P`) detiene el árbol con SIGSTOP y lo continúa con SIGCONT.
+//! (`Ctrl+P`) lo detiene con SIGSTOP y lo continúa con SIGCONT.
 //!
-//! En unix los procesos hijos se rastrean por `/proc` (descendientes); en
-//! sistemas sin `/proc` (macOS) y en otros, las señales caen solo sobre
-//! yt-dlp (sus hijos mueren solos al cerrarse sus tubos).
+//! El control del proceso vive en [`crate::process_ctl`]: cada descarga se
+//! lanza en su propio grupo de procesos (unix) o job object (Windows), sin
+//! leer `/proc`.
 
 use std::io::{BufRead, Read};
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -25,6 +25,7 @@ use std::time::Duration;
 use serde_json::Value;
 
 use crate::errors;
+use crate::process_ctl;
 
 pub const PROG_PREFIX: &str = "[SYNGET]\t";
 pub const PATH_PREFIX: &str = "SYNGET_PATH=";
@@ -257,86 +258,6 @@ pub fn parse_search_json(text: &str) -> Result<Vec<SearchResult>, DownloadError>
     Ok(results)
 }
 
-/// Árbol de procesos enraizado en `pid`: él mismo más todos sus
-/// descendientes, leídos de `/proc/<pid>/task/<tid>/children`.
-///
-/// En sistemas sin `/proc` (macOS) solo se obtiene la raíz: las señales
-/// aún llegan a yt-dlp, aunque no a sus hijos.
-#[cfg(unix)]
-fn process_tree(pid: i32) -> Vec<i32> {
-    let mut tree = vec![pid];
-    let mut pending = vec![pid];
-    while let Some(current) = pending.pop() {
-        let Ok(entries) = std::fs::read_dir(format!("/proc/{current}/task")) else {
-            continue; // sin /proc o proceso ya muerto: solo la raíz
-        };
-        for entry in entries.flatten() {
-            let Ok(text) = std::fs::read_to_string(entry.path().join("children")) else {
-                continue;
-            };
-            for child in text
-                .split_whitespace()
-                .filter_map(|pid| pid.parse::<i32>().ok())
-            {
-                if !tree.contains(&child) {
-                    tree.push(child);
-                    pending.push(child);
-                }
-            }
-        }
-    }
-    tree
-}
-
-/// Envía una señal a yt-dlp y a todos sus descendientes.
-#[cfg(unix)]
-fn signal_tree(pid: u32, signal: libc::c_int) {
-    for target in process_tree(pid as i32) {
-        // Un pid que ya murió (ESRCH) o que no podemos señalar (EPERM)
-        // no es problema: la señal cae donde sea posible.
-        unsafe {
-            libc::kill(target, signal);
-        }
-    }
-}
-
-/// Detiene el árbol con SIGSTOP (pausa, Ctrl+P).
-#[cfg(unix)]
-fn stop_tree(pid: u32) {
-    signal_tree(pid, libc::SIGSTOP);
-}
-
-/// Continúa el árbol detenido con SIGCONT (reanudar).
-#[cfg(unix)]
-fn continue_tree(pid: u32) {
-    signal_tree(pid, libc::SIGCONT);
-}
-
-/// Sin mecanismo de señales (no unix): la pausa queda solo lógica.
-#[cfg(not(unix))]
-fn stop_tree(_pid: u32) {}
-
-#[cfg(not(unix))]
-fn continue_tree(_pid: u32) {}
-
-/// Mata yt-dlp y sus descendientes al cancelar (Ctrl+X): si el árbol
-/// estaba detenido, primero se despierta con SIGCONT para que la muerte
-/// no quede pendiente. Sin residuos: yt-dlp y ffmpeg mueren juntos.
-#[cfg(unix)]
-fn kill_process_tree(_child: &mut Child, pid: u32, stopped: bool) {
-    if stopped {
-        continue_tree(pid);
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    signal_tree(pid, libc::SIGKILL);
-}
-
-/// Igual, en sistemas sin señales: se mata solo el proceso directo.
-#[cfg(not(unix))]
-fn kill_process_tree(child: &mut Child, _pid: u32, _stopped: bool) {
-    let _ = child.kill();
-}
-
 #[derive(Clone)]
 pub struct Downloader {
     pub outdir: PathBuf,
@@ -452,11 +373,14 @@ impl Downloader {
 
     /// Descarga `url` y devuelve la ruta del archivo final.
     ///
-    /// - `cancel` (Ctrl+X): al marcarse se mata el árbol entero de yt-dlp
-    ///   y se devuelve [`DownloadError::Cancelled`].
-    /// - `pause` (Ctrl+P): al marcarse se detiene el árbol con SIGSTOP y
+    /// - `cancel` (Ctrl+X): al marcarse se mata el grupo entero de yt-dlp
+    ///   (ver [`crate::process_ctl`]) y se devuelve
+    ///   [`DownloadError::Cancelled`].
+    /// - `pause` (Ctrl+P): al marcarse se detiene el grupo con SIGSTOP y
     ///   se llama a `on_paused` (la interfaz confirma el estado «pausada»);
-    ///   al desmarcarse el árbol continúa con SIGCONT, sin relanzar nada.
+    ///   al desmarcarse el grupo continúa con SIGCONT, sin relanzar nada.
+    ///   En plataformas sin parada de procesos (Windows) [`process_ctl::
+    ///   pause_soportada`] es `false` y la interfaz nunca marca la pausa.
     ///
     /// La lectura de stdout pasa por un canal con temporizador: aunque
     /// yt-dlp calle (o quede detenido), el bucle comprueba las banderas
@@ -480,6 +404,9 @@ impl Downloader {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        // Grupo propio por descarga: las señales y la muerte caen sobre el
+        // grupo entero (yt-dlp + ffmpeg), sin leer /proc.
+        process_ctl::preparar(&mut command);
         let mut child = command.spawn().map_err(|err| {
             if err.kind() == std::io::ErrorKind::NotFound {
                 DownloadError::YtDlpMissing
@@ -487,7 +414,7 @@ impl Downloader {
                 DownloadError::Io(err)
             }
         })?;
-        let child_pid = child.id();
+        let mut grupo = process_ctl::Grupo::adjuntar(&mut child).map_err(DownloadError::Io)?;
 
         // stderr en un hilo aparte: si se llena el buffer el proceso se bloquea.
         let stderr_handle = child.stderr.take().expect("stderr piped");
@@ -548,22 +475,22 @@ impl Downloader {
                 }
             }
 
-            // Cancelar (Ctrl+X): árbol entero fuera, sin residuos.
+            // Cancelar (Ctrl+X): grupo entero fuera, sin residuos.
             if cancel.load(Ordering::Relaxed) {
-                kill_process_tree(&mut child, child_pid, stopped);
+                grupo.matar(stopped);
                 let _ = child.wait();
                 let _ = stderr_thread.join();
                 return Err(DownloadError::Cancelled);
             }
 
-            // Pausar / reanudar (Ctrl+P): SIGSTOP y SIGCONT sobre el árbol.
+            // Pausar / reanudar (Ctrl+P): SIGSTOP y SIGCONT sobre el grupo.
             let paused = pause.load(Ordering::Relaxed);
             if paused && !stopped {
-                stop_tree(child_pid);
+                grupo.detener();
                 stopped = true;
                 on_paused();
             } else if stopped && !paused {
-                continue_tree(child_pid);
+                grupo.continuar();
                 stopped = false;
             }
         }
@@ -786,31 +713,5 @@ mod tests {
         assert_eq!(missing.kind(), errors::ErrorKind::Dependency);
 
         assert_eq!(DownloadError::Cancelled.to_string(), "descarga cancelada");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn arbol_de_procesos_incluye_hijos() {
-        // «sleep 2 & wait» mantiene vivo a sh con un hijo: el árbol leído
-        // de /proc debe contener ambos (la pausa/cancelación los alcanza).
-        let mut sh = std::process::Command::new("sh")
-            .args(["-c", "sleep 2 & wait"])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .expect("sh disponible");
-        let sh_pid = sh.id() as i32;
-        let mut tree = process_tree(sh_pid);
-        for _ in 0..20 {
-            if tree.len() >= 2 {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-            tree = process_tree(sh_pid);
-        }
-        assert!(tree.contains(&sh_pid), "la raíz siempre está");
-        assert!(tree.len() >= 2, "el hijo debe aparecer: {tree:?}");
-        let _ = sh.kill();
-        let _ = sh.wait();
     }
 }

@@ -559,7 +559,16 @@ impl UiState {
 
     /// Ctrl+P: pausa la descarga activa (el hilo detiene yt-dlp con SIGSTOP)
     /// o reanuda la pausada (el hilo la continúa con SIGCONT).
+    ///
+    /// En plataformas sin parada de procesos (Windows) no hay pausa que
+    /// pedir: se avisa y se sugiere cancelar.
     fn toggle_pause(&mut self) {
+        if !crate::process_ctl::pause_soportada() {
+            self.set_notice(plain_notice(
+                "Esta plataforma no puede pausar descargas · Ctrl+X cancela.",
+            ));
+            return;
+        }
         if self.queue.resume_paused().is_some() {
             self.set_notice(plain_notice("Reanudando la descarga…"));
             return;
@@ -1087,8 +1096,9 @@ impl UiState {
             ("Esc", "Limpiar"),
             ("Ctrl+X", "Cancelar"),
         ];
-        // Ctrl+P solo aparece cuando hay algo que pausar o reanudar.
-        if self.queue.active().is_some() {
+        // Ctrl+P solo aparece cuando hay algo que pausar o reanudar (y solo
+        // donde existe la parada de procesos: no en Windows).
+        if crate::process_ctl::pause_soportada() && self.queue.active().is_some() {
             bindings.push(("Ctrl+P", "Pausa"));
         }
         bindings.push(("Ctrl+R", "Reintentar"));
