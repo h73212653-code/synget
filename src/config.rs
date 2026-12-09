@@ -19,8 +19,21 @@ pub const DEFAULT_MUSIC_DIR: &str = "~/Musica";
 pub const DEFAULT_FORMAT: &str = "mp3";
 pub const DEFAULT_QUALITY: &str = "192";
 pub const DEFAULT_COOKIES_FROM_BROWSER: &str = "";
+/// La cola y el historial se guardan entre sesiones (v2.2.0).
+pub const DEFAULT_PERSIST: bool = true;
+/// Reintentos de red que yt-dlp hace por descarga (0-10).
+pub const DEFAULT_RETRIES: i64 = 3;
+/// Límites de `retries` para no pasar una locura a YouTube.
+pub const RETRIES_RANGE: std::ops::RangeInclusive<i64> = 0..=10;
 
-const KEYS: [&str; 4] = ["music_dir", "format", "quality", "cookies_from_browser"];
+const KEYS: [&str; 6] = [
+    "music_dir",
+    "format",
+    "quality",
+    "cookies_from_browser",
+    "persist",
+    "retries",
+];
 
 /// Límites razonables por formato para `quality` (kbps). "0" siempre vale:
 /// significa «la mejor calidad posible» (VBR en mp3).
@@ -51,6 +64,10 @@ pub struct Config {
     pub format: String,
     pub quality: String,
     pub cookies_from_browser: String,
+    /// Guardar la cola y el historial entre sesiones.
+    pub persist: bool,
+    /// Reintentos de red que yt-dlp hace por descarga.
+    pub retries: i64,
     pub config_file: Option<PathBuf>,
 }
 
@@ -98,6 +115,20 @@ pub fn config_path_with(xdg_config_home: Option<&str>) -> PathBuf {
     root.join("synget").join("config.toml")
 }
 
+/// Carpeta de datos de SYNGET (la del config.toml): ahí viven también
+/// `estado.toml` e `historial.jsonl` (ver [`crate::state`]).
+pub fn state_dir() -> PathBuf {
+    state_dir_with(std::env::var("XDG_CONFIG_HOME").ok().as_deref())
+}
+
+/// Versión inyectable de [`state_dir`] (para pruebas).
+pub fn state_dir_with(xdg_config_home: Option<&str>) -> PathBuf {
+    config_path_with(xdg_config_home)
+        .parent()
+        .unwrap_or(Path::new("."))
+        .to_path_buf()
+}
+
 fn default_table() -> Table {
     [
         (
@@ -116,6 +147,8 @@ fn default_table() -> Table {
             "cookies_from_browser".to_string(),
             Value::String(DEFAULT_COOKIES_FROM_BROWSER.to_string()),
         ),
+        ("persist".to_string(), Value::Boolean(DEFAULT_PERSIST)),
+        ("retries".to_string(), Value::Integer(DEFAULT_RETRIES)),
     ]
     .into_iter()
     .collect()
@@ -244,13 +277,64 @@ pub fn validate(data: &Table, origin: &str) -> Result<Config, ConfigError> {
             )));
         }
     };
+    let persist = validate_persist(&get("persist"))?;
+    let retries = validate_retries(&get("retries"))?;
     Ok(Config {
         music_dir,
         format: fmt,
         quality,
         cookies_from_browser: cookies,
+        persist,
+        retries,
         config_file: None,
     })
+}
+
+/// `persist` acepta booleano o texto («true»/«1»/«sí», «false»/«0»/«no»).
+pub fn validate_persist(value: &Value) -> Result<bool, ConfigError> {
+    match value {
+        Value::Boolean(flag) => Ok(*flag),
+        Value::String(raw) => match raw.trim().to_lowercase().as_str() {
+            "true" | "1" | "si" | "sí" | "yes" => Ok(true),
+            "false" | "0" | "no" => Ok(false),
+            other => Err(ConfigError(format!(
+                "persist debe ser true o false, se recibió {other:?}"
+            ))),
+        },
+        other => Err(ConfigError(format!(
+            "persist debe ser true o false, se recibió {}",
+            describe_value(other)
+        ))),
+    }
+}
+
+/// `retries` acepta número o texto numérico, dentro de [`RETRIES_RANGE`].
+pub fn validate_retries(value: &Value) -> Result<i64, ConfigError> {
+    let text = match value {
+        Value::Integer(number) => number.to_string(),
+        Value::String(text) => text.trim().to_string(),
+        other => {
+            return Err(ConfigError(format!(
+                "retries debe ser un número, se recibió {}",
+                describe_value(other)
+            )));
+        }
+    };
+    let retries: i64 = text.parse().map_err(|_| {
+        ConfigError(format!(
+            "retries {text:?} no es un número; usa entre {} y {}",
+            RETRIES_RANGE.start(),
+            RETRIES_RANGE.end()
+        ))
+    })?;
+    if !RETRIES_RANGE.contains(&retries) {
+        return Err(ConfigError(format!(
+            "retries {retries} fuera de rango; usa entre {} y {}",
+            RETRIES_RANGE.start(),
+            RETRIES_RANGE.end()
+        )));
+    }
+    Ok(retries)
 }
 
 /// Carga la configuración con la prioridad documentada al inicio.
@@ -290,6 +374,8 @@ pub fn load_config(
         ("SYNGET_FORMAT", "format"),
         ("SYNGET_QUALITY", "quality"),
         ("SYNGET_COOKIES_FROM_BROWSER", "cookies_from_browser"),
+        ("SYNGET_PERSIST", "persist"),
+        ("SYNGET_RETRIES", "retries"),
     ];
     for (var, key) in env_map {
         let value = env.get(var).map(|value| value.trim()).unwrap_or("");
@@ -331,6 +417,9 @@ pub fn apply_cli(config: &Config, overrides: &CliOverrides) -> Result<Config, Co
         "cookies_from_browser".to_string(),
         Value::String(config.cookies_from_browser.clone()),
     );
+    // La CLI no tiene banderas para estas dos claves: se conservan tal cual.
+    data.insert("persist".to_string(), Value::Boolean(config.persist));
+    data.insert("retries".to_string(), Value::Integer(config.retries));
     if let Some(dir) = overrides.output_dir.as_deref() {
         data.insert("music_dir".to_string(), Value::String(dir.to_string()));
     }
@@ -531,6 +620,8 @@ mod tests {
             format: "mp3".to_string(),
             quality: "192".to_string(),
             cookies_from_browser: String::new(),
+            persist: true,
+            retries: 3,
             config_file: None,
         };
         let overrides = CliOverrides {
@@ -549,5 +640,70 @@ mod tests {
         assert!(error
             .to_string()
             .contains("cookies_from_browser debe ser un texto"));
+    }
+
+    #[test]
+    fn persist_y_retries_por_defecto() {
+        let dir = tempfile::tempdir().unwrap();
+        let (config, _) =
+            load_config(Some(&dir.path().join("no-existe.toml")), &env_map(&[])).unwrap();
+        assert!(config.persist);
+        assert_eq!(config.retries, DEFAULT_RETRIES);
+    }
+
+    #[test]
+    fn persist_y_retries_desde_archivo_y_env() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_config(dir.path(), "persist = false\nretries = 7\n");
+        let (config, _) = load_config(Some(&path), &env_map(&[])).unwrap();
+        assert!(!config.persist);
+        assert_eq!(config.retries, 7);
+        // el entorno gana al archivo
+        let env = env_map(&[("SYNGET_PERSIST", "1"), ("SYNGET_RETRIES", "0")]);
+        let (config, _) = load_config(Some(&path), &env).unwrap();
+        assert!(config.persist);
+        assert_eq!(config.retries, 0);
+        // apply_cli las conserva (la CLI no tiene banderas para eso)
+        let merged = apply_cli(&config, &CliOverrides::default()).unwrap();
+        assert!(merged.persist);
+        assert_eq!(merged.retries, 0);
+    }
+
+    #[test]
+    fn persist_acepta_textos_y_rechaza_otros() {
+        // textos que activan
+        for text in ["true", "TRUE", "1", "sí", "yes"] {
+            assert!(
+                validate_persist(&Value::String(text.into())).unwrap(),
+                "{text}"
+            );
+        }
+        // textos que desactivan
+        for text in ["false", "0", "no"] {
+            assert!(
+                !validate_persist(&Value::String(text.into())).unwrap(),
+                "{text}"
+            );
+        }
+        assert!(validate_persist(&Value::Boolean(true)).unwrap());
+        let malo = validate_persist(&Value::String("quizá".into())).unwrap_err();
+        assert!(malo.to_string().contains("true o false"));
+        let tipo = validate_persist(&Value::Integer(1)).unwrap_err();
+        assert!(tipo.to_string().contains("true o false"));
+    }
+
+    #[test]
+    fn retries_valida_rango() {
+        assert_eq!(validate_retries(&Value::Integer(10)).unwrap(), 10);
+        assert_eq!(validate_retries(&Value::String(" 5 ".into())).unwrap(), 5);
+        let alto = validate_retries(&Value::Integer(11)).unwrap_err();
+        assert!(alto.to_string().contains("fuera de rango"));
+        let negativo = validate_retries(&Value::Integer(-1)).unwrap_err();
+        assert!(negativo.to_string().contains("fuera de rango"));
+        let texto = validate_retries(&Value::String("muchos".into())).unwrap_err();
+        assert!(texto.to_string().contains("no es un número"));
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_config(dir.path(), "retries = \"x\"\n");
+        assert!(load_config(Some(&path), &env_map(&[])).is_err());
     }
 }

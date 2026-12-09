@@ -7,13 +7,20 @@
 //! - `--exec after_move:echo SYNGET_PATH=%(filepath)q` emite la ruta final
 //!   del archivo (también cuando yt-dlp se salta una descarga ya hecha).
 //!
-//! La cancelación mata el proceso (`Ctrl+X`): es lo más fiable porque yt-dlp
-//! puede estar en plena conversión con ffmpeg.
+//! La cancelación (`Ctrl+X`) mata el árbol entero (yt-dlp + ffmpeg): es lo
+//! más fiable porque yt-dlp puede estar en plena conversión. La pausa
+//! (`Ctrl+P`) detiene el árbol con SIGSTOP y lo continúa con SIGCONT.
+//!
+//! En unix los procesos hijos se rastrean por `/proc` (descendientes); en
+//! sistemas sin `/proc` (macOS) y en otros, las señales caen solo sobre
+//! yt-dlp (sus hijos mueren solos al cerrarse sus tubos).
 
 use std::io::{BufRead, Read};
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::time::Duration;
 
 use serde_json::Value;
 
@@ -250,12 +257,94 @@ pub fn parse_search_json(text: &str) -> Result<Vec<SearchResult>, DownloadError>
     Ok(results)
 }
 
+/// Árbol de procesos enraizado en `pid`: él mismo más todos sus
+/// descendientes, leídos de `/proc/<pid>/task/<tid>/children`.
+///
+/// En sistemas sin `/proc` (macOS) solo se obtiene la raíz: las señales
+/// aún llegan a yt-dlp, aunque no a sus hijos.
+#[cfg(unix)]
+fn process_tree(pid: i32) -> Vec<i32> {
+    let mut tree = vec![pid];
+    let mut pending = vec![pid];
+    while let Some(current) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(format!("/proc/{current}/task")) else {
+            continue; // sin /proc o proceso ya muerto: solo la raíz
+        };
+        for entry in entries.flatten() {
+            let Ok(text) = std::fs::read_to_string(entry.path().join("children")) else {
+                continue;
+            };
+            for child in text
+                .split_whitespace()
+                .filter_map(|pid| pid.parse::<i32>().ok())
+            {
+                if !tree.contains(&child) {
+                    tree.push(child);
+                    pending.push(child);
+                }
+            }
+        }
+    }
+    tree
+}
+
+/// Envía una señal a yt-dlp y a todos sus descendientes.
+#[cfg(unix)]
+fn signal_tree(pid: u32, signal: libc::c_int) {
+    for target in process_tree(pid as i32) {
+        // Un pid que ya murió (ESRCH) o que no podemos señalar (EPERM)
+        // no es problema: la señal cae donde sea posible.
+        unsafe {
+            libc::kill(target, signal);
+        }
+    }
+}
+
+/// Detiene el árbol con SIGSTOP (pausa, Ctrl+P).
+#[cfg(unix)]
+fn stop_tree(pid: u32) {
+    signal_tree(pid, libc::SIGSTOP);
+}
+
+/// Continúa el árbol detenido con SIGCONT (reanudar).
+#[cfg(unix)]
+fn continue_tree(pid: u32) {
+    signal_tree(pid, libc::SIGCONT);
+}
+
+/// Sin mecanismo de señales (no unix): la pausa queda solo lógica.
+#[cfg(not(unix))]
+fn stop_tree(_pid: u32) {}
+
+#[cfg(not(unix))]
+fn continue_tree(_pid: u32) {}
+
+/// Mata yt-dlp y sus descendientes al cancelar (Ctrl+X): si el árbol
+/// estaba detenido, primero se despierta con SIGCONT para que la muerte
+/// no quede pendiente. Sin residuos: yt-dlp y ffmpeg mueren juntos.
+#[cfg(unix)]
+fn kill_process_tree(_child: &mut Child, pid: u32, stopped: bool) {
+    if stopped {
+        continue_tree(pid);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    signal_tree(pid, libc::SIGKILL);
+}
+
+/// Igual, en sistemas sin señales: se mata solo el proceso directo.
+#[cfg(not(unix))]
+fn kill_process_tree(child: &mut Child, _pid: u32, _stopped: bool) {
+    let _ = child.kill();
+}
+
 #[derive(Clone)]
 pub struct Downloader {
     pub outdir: PathBuf,
     pub fmt: String,
     pub quality: String,
     pub cookies_from_browser: String,
+    /// Reintentos por archivo y por fragmento (config `retries`, 0-10).
+    pub retries: i64,
 }
 
 impl Downloader {
@@ -264,12 +353,14 @@ impl Downloader {
         fmt: impl Into<String>,
         quality: impl Into<String>,
         cookies_from_browser: impl Into<String>,
+        retries: i64,
     ) -> Self {
         Downloader {
             outdir: outdir.into(),
             fmt: fmt.into(),
             quality: quality.into(),
             cookies_from_browser: cookies_from_browser.into(),
+            retries,
         }
     }
 
@@ -307,9 +398,9 @@ impl Downloader {
             "--output".to_string(),
             "%(title)s.%(ext)s".to_string(),
             "--retries".to_string(),
-            "3".to_string(),
+            self.retries.to_string(),
             "--fragment-retries".to_string(),
-            "3".to_string(),
+            self.retries.to_string(),
             // Equivalente CLI de la opción de API concurrent_fragment_downloads
             "--concurrent-fragments".to_string(),
             "4".to_string(),
@@ -361,13 +452,22 @@ impl Downloader {
 
     /// Descarga `url` y devuelve la ruta del archivo final.
     ///
-    /// `cancel` se comprueba en cada línea de progreso: al estar marcado se
-    /// mata el proceso de yt-dlp y se devuelve [`DownloadError::Cancelled`].
+    /// - `cancel` (Ctrl+X): al marcarse se mata el árbol entero de yt-dlp
+    ///   y se devuelve [`DownloadError::Cancelled`].
+    /// - `pause` (Ctrl+P): al marcarse se detiene el árbol con SIGSTOP y
+    ///   se llama a `on_paused` (la interfaz confirma el estado «pausada»);
+    ///   al desmarcarse el árbol continúa con SIGCONT, sin relanzar nada.
+    ///
+    /// La lectura de stdout pasa por un canal con temporizador: aunque
+    /// yt-dlp calle (o quede detenido), el bucle comprueba las banderas
+    /// cada 100 ms.
     pub fn download(
         &self,
         url: &str,
         on_progress: &mut dyn FnMut(Progress),
         cancel: &AtomicBool,
+        pause: &AtomicBool,
+        on_paused: &mut dyn FnMut(),
     ) -> Result<PathBuf, DownloadError> {
         if cancel.load(Ordering::Relaxed) {
             return Err(DownloadError::Cancelled);
@@ -387,6 +487,7 @@ impl Downloader {
                 DownloadError::Io(err)
             }
         })?;
+        let child_pid = child.id();
 
         // stderr en un hilo aparte: si se llena el buffer el proceso se bloquea.
         let stderr_handle = child.stderr.take().expect("stderr piped");
@@ -396,40 +497,74 @@ impl Downloader {
             buf
         });
 
+        // stdout se reenvía por un canal: el bucle principal hace `recv` con
+        // temporizador para poder reaccionar a cancelar/pausar aunque no
+        // lleguen líneas (yt-dlp callado o detenido con SIGSTOP).
         let stdout = child.stdout.take().expect("stdout piped");
-        let reader = std::io::BufReader::new(stdout);
+        let (line_tx, line_rx) = mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            let reader = std::io::BufReader::new(stdout);
+            for line in reader.lines() {
+                let Ok(line) = line else { break };
+                if line_tx.send(line).is_err() {
+                    break; // el bucle principal ya terminó
+                }
+            }
+        });
+
         let mut final_path: Option<PathBuf> = None;
         let mut last_title = String::new();
+        let mut stopped = false; // el árbol está detenido con SIGSTOP
+        let mut ended = false; // el hilo de stdout ya no manda nada
 
-        for line in reader.lines() {
-            let Ok(line) = line else { break };
+        while !ended {
+            let line = match line_rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(line) => Some(line),
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    ended = true;
+                    None
+                }
+            };
+
+            if let Some(line) = line {
+                if let Some(progress) = parse_progress_line(&line, &last_title) {
+                    if !progress.title.is_empty() {
+                        last_title = progress.title.clone();
+                    }
+                    on_progress(progress);
+                } else if line.starts_with(PATH_PREFIX) {
+                    if let Some(path) = parse_path_line(&line) {
+                        final_path = Some(path);
+                    }
+                } else if is_converting_line(&line) {
+                    on_progress(Progress {
+                        status: ProgressStatus::Converting,
+                        percent: 100.0,
+                        speed: String::new(),
+                        eta: String::new(),
+                        title: last_title.clone(),
+                    });
+                }
+            }
+
+            // Cancelar (Ctrl+X): árbol entero fuera, sin residuos.
             if cancel.load(Ordering::Relaxed) {
-                let _ = child.kill();
+                kill_process_tree(&mut child, child_pid, stopped);
                 let _ = child.wait();
                 let _ = stderr_thread.join();
                 return Err(DownloadError::Cancelled);
             }
-            if let Some(progress) = parse_progress_line(&line, &last_title) {
-                if !progress.title.is_empty() {
-                    last_title = progress.title.clone();
-                }
-                on_progress(progress);
-                continue;
-            }
-            if line.starts_with(PATH_PREFIX) {
-                if let Some(path) = parse_path_line(&line) {
-                    final_path = Some(path);
-                }
-                continue;
-            }
-            if is_converting_line(&line) {
-                on_progress(Progress {
-                    status: ProgressStatus::Converting,
-                    percent: 100.0,
-                    speed: String::new(),
-                    eta: String::new(),
-                    title: last_title.clone(),
-                });
+
+            // Pausar / reanudar (Ctrl+P): SIGSTOP y SIGCONT sobre el árbol.
+            let paused = pause.load(Ordering::Relaxed);
+            if paused && !stopped {
+                stop_tree(child_pid);
+                stopped = true;
+                on_paused();
+            } else if stopped && !paused {
+                continue_tree(child_pid);
+                stopped = false;
             }
         }
 
@@ -554,7 +689,7 @@ mod tests {
 
     #[test]
     fn argumentos_de_descarga_completos() {
-        let downloader = Downloader::new("/tmp/musica", "mp3", "192", "");
+        let downloader = Downloader::new("/tmp/musica", "mp3", "192", "", 3);
         let args = downloader.download_args("https://youtu.be/x");
         let joined = args.join(" ");
         assert!(args.starts_with(&["--no-playlist".to_string()]));
@@ -569,8 +704,25 @@ mod tests {
     }
 
     #[test]
+    fn reintentos_configurables() {
+        // los reintentos de config van a yt-dlp (archivo y fragmentos)
+        let downloader = Downloader::new("/tmp/musica", "mp3", "192", "", 7);
+        let args = downloader.download_args("https://youtu.be/x");
+        let position = args
+            .iter()
+            .position(|arg| arg == "--retries")
+            .expect("debe pasar --retries");
+        assert_eq!(args[position + 1], "7");
+        let position = args
+            .iter()
+            .position(|arg| arg == "--fragment-retries")
+            .expect("debe pasar --fragment-retries");
+        assert_eq!(args[position + 1], "7");
+    }
+
+    #[test]
     fn cookies_se_pasan_a_yt_dlp() {
-        let downloader = Downloader::new("/tmp/musica", "mp3", "192", "firefox");
+        let downloader = Downloader::new("/tmp/musica", "mp3", "192", "firefox", 3);
         let args = downloader.download_args("https://youtu.be/x");
         let position = args
             .iter()
@@ -634,5 +786,31 @@ mod tests {
         assert_eq!(missing.kind(), errors::ErrorKind::Dependency);
 
         assert_eq!(DownloadError::Cancelled.to_string(), "descarga cancelada");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn arbol_de_procesos_incluye_hijos() {
+        // «sleep 2 & wait» mantiene vivo a sh con un hijo: el árbol leído
+        // de /proc debe contener ambos (la pausa/cancelación los alcanza).
+        let mut sh = std::process::Command::new("sh")
+            .args(["-c", "sleep 2 & wait"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("sh disponible");
+        let sh_pid = sh.id() as i32;
+        let mut tree = process_tree(sh_pid);
+        for _ in 0..20 {
+            if tree.len() >= 2 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            tree = process_tree(sh_pid);
+        }
+        assert!(tree.contains(&sh_pid), "la raíz siempre está");
+        assert!(tree.len() >= 2, "el hijo debe aparecer: {tree:?}");
+        let _ = sh.kill();
+        let _ = sh.wait();
     }
 }

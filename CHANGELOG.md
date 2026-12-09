@@ -6,6 +6,40 @@ y el versionado, [SemVer](https://semver.org/lang/es/).
 
 ## [Sin publicar]
 
+## [2.2.0] - 2026-12-09
+
+### Añadido
+
+- **Memoria entre sesiones**: la cola y su estado se guardan en
+  `~/.config/synget/estado.toml` (se reanudan los pendientes al reabrir, con
+  aviso «Sesión recuperada») y cada resultado queda anotado en
+  `~/.config/synget/historial.jsonl` (append-only). Escritura atómica
+  (tmp + rename) y solo cuando la cola cambia. Se puede apagar con
+  `persist = false`.
+- **Pausa y reanudación** (`Ctrl+P`): detiene el proceso de yt-dlp **y su
+  árbol entero** con `SIGSTOP` (leyendo `/proc/<pid>/task/*/children`) y lo
+  continúa con `SIGCONT`. Una descarga pausada no bloquea la cola: el resto
+  de trabajos esperan su hueco serial.
+- **Cancelación segura**: `Ctrl+X` (y `Ctrl+Q` al salir) mata el árbol de
+  procesos completo con `SIGKILL` — si estaba detenido, primero lo despierta
+  con `SIGCONT`. Sin procesos residuales ni archivos a medias bloqueados.
+- `synget --doctor --json`: el diagnóstico completo en JSON con claves en
+  español, solo datos técnicos (nunca cookies ni enlaces; las rutas de casa
+  aparecen comprimidas a `~`). Los códigos de salida no cambian (0 todo ok,
+  1 con problemas).
+- Opciones nuevas de configuración: `persist` (guardar estado, por defecto
+  `true`) y `retries` (reintentos de yt-dlp, 0–10, por defecto 3; se pasan a
+  `--retries` y `--fragment-retries`). Variables de entorno
+  `SYNGET_PERSIST` y `SYNGET_RETRIES`.
+- El pie de la interfaz muestra `Ctrl+P` solo cuando hay una descarga activa
+  que pausar o reanudar.
+
+### Corregido
+
+- `set_paused` confirmaba la pausa limpiando la bandera de pausa; el bucle de
+  descargas mandaba `SIGCONT` al instante y la pausa no duraba. La bandera
+  ahora se apaga solo en `resume_paused` (el segundo `Ctrl+P`).
+
 ## [2.1.0] - 2026-12-09
 
 ### Añadido

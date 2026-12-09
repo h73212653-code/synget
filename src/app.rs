@@ -6,18 +6,20 @@
 //!
 //! - `Ctrl+Q` salir · `Ctrl+O` abrir la carpeta · `Ctrl+L` volver al enlace
 //! - `Esc` limpiar la entrada y los resultados
-//! - `Ctrl+X` cancelar · `Ctrl+R` reintentar · `Ctrl+W` limpiar la cola
+//! - `Ctrl+X` cancelar · `Ctrl+P` pausar/reanudar · `Ctrl+R` reintentar
+//! - `Ctrl+W` limpiar la cola
 //! - Edición tipo readline: `Ctrl+A`/`Ctrl+E` (inicio/fin), `Ctrl+K`/`Ctrl+U`
 //!   (borrar hasta el fin/principio), `Alt+B`/`Alt+F` (saltar palabras)
 //!
 //! Arquitectura de hilos: el bucle principal dibuja y lee teclas; un hilo
 //! «supervisor» ejecuta las descargas de una en una (política serial) y hilos
 //! puntuales hacen las búsquedas. Todo el estado de la cola vive en el hilo
-//! principal; los trabajadores se comunican por canales `mpsc`.
+//! principal; los trabajadores se comunican por canales `mpsc`. La cola se
+//! guarda entre arranques en `estado.toml` (config `persist`).
 
 use std::collections::HashMap;
 use std::io::{self, Stdout};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
@@ -39,9 +41,10 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::Terminal;
 
-use crate::config::Config;
+use crate::config::{self, Config};
 use crate::downloader::{DownloadError, Downloader, Progress, ProgressStatus, SearchResult};
 use crate::queue::{CancelOutcome, Job, JobStatus, Queue};
+use crate::state::{self, EntradaHistorial, RutasEstado};
 use crate::util::{format_duration, is_url};
 
 /// cuántos resultados de búsqueda se piden a yt-dlp (igual que antes).
@@ -75,6 +78,10 @@ enum AppEvent {
         id: usize,
         progress: Progress,
     },
+    /// yt-dlp quedó detenido con SIGSTOP (Ctrl+P pedido y concedido).
+    JobPaused {
+        id: usize,
+    },
     JobDone {
         id: usize,
         path: PathBuf,
@@ -94,6 +101,7 @@ enum Command {
         id: usize,
         url: String,
         cancel: Arc<AtomicBool>,
+        pause: Arc<AtomicBool>,
     },
 }
 
@@ -123,6 +131,11 @@ struct UiState {
     event_tx: Sender<AppEvent>,
     event_rx: Receiver<AppEvent>,
     command_tx: Sender<Command>,
+    /// Guardar/restaurar la cola entre arranques (config `persist`).
+    persist: bool,
+    rutas: RutasEstado,
+    /// Último texto volcado a `estado.toml`: si no cambió, no se reescribe.
+    saved_snapshot: Option<String>,
 }
 
 fn plain_notice(text: &str) -> Vec<Span<'static>> {
@@ -382,6 +395,7 @@ impl UiState {
                     id,
                     url: job.url.clone(),
                     cancel: Arc::clone(&job.cancel),
+                    pause: Arc::clone(&job.pause),
                 };
                 let _ = self.command_tx.send(command);
             }
@@ -543,6 +557,51 @@ impl UiState {
         }
     }
 
+    /// Ctrl+P: pausa la descarga activa (el hilo detiene yt-dlp con SIGSTOP)
+    /// o reanuda la pausada (el hilo la continúa con SIGCONT).
+    fn toggle_pause(&mut self) {
+        if self.queue.resume_paused().is_some() {
+            self.set_notice(plain_notice("Reanudando la descarga…"));
+            return;
+        }
+        if self.queue.pause_active() {
+            self.set_notice(plain_notice("Pausando la descarga…"));
+        } else {
+            self.set_notice(plain_notice("No hay ninguna descarga que pausar."));
+        }
+    }
+
+    /// Anota el resultado de una descarga en `historial.jsonl` (solo si
+    /// `persist`; el historial es append-only y su fallo no molesta).
+    fn record_history(&self, accion: &'static str, id: usize, ruta: Option<&Path>, error: &str) {
+        if !self.persist {
+            return;
+        }
+        let Some(job) = self.queue.find(id) else {
+            return;
+        };
+        let entrada = EntradaHistorial::nueva(accion, &job.url, &job.title, ruta, error);
+        let _ = state::append_history(&self.rutas.historial, &entrada);
+    }
+
+    /// Vuelca la cola a `estado.toml` solo si cambió desde el último guardado
+    /// (y solo con `persist` activo). Un fallo al guardar no corta la sesión:
+    /// se reintenta en la siguiente vuelta del bucle.
+    fn maybe_save(&mut self) {
+        if !self.persist {
+            return;
+        }
+        let Ok(texto) = state::estado_clave(self.queue.jobs()) else {
+            return;
+        };
+        if self.saved_snapshot.as_deref() == Some(texto.as_str()) {
+            return; // la cola no cambió
+        }
+        if state::save_estado(&self.rutas.estado, self.queue.jobs()).is_ok() {
+            self.saved_snapshot = Some(texto);
+        }
+    }
+
     /// Ctrl+R: vuelve a encolar los trabajos fallados o cancelados.
     fn retry_failed(&mut self) {
         let affected: Vec<usize> = self
@@ -638,17 +697,9 @@ impl UiState {
                 };
                 self.status_lines.insert(id, text);
             }
-            AppEvent::JobDone { id, path } => {
-                self.queue.set_done(id, path);
-                self.status_lines.remove(&id);
-                self.start_next();
-            }
-            AppEvent::JobFailed { id, error } => {
-                self.queue.set_error(id, error);
-                self.status_lines.remove(&id);
-                self.start_next();
-            }
-            AppEvent::JobCancelled { id } => {
+            AppEvent::JobPaused { id } => {
+                // Solo si el trabajo sigue activo (entre medias pudo haber
+                // llegado un Ctrl+X o un resultado).
                 let still_downloading = self
                     .queue
                     .find(id)
@@ -656,6 +707,31 @@ impl UiState {
                 if !still_downloading {
                     return;
                 }
+                self.queue.set_paused(id);
+                self.status_lines.remove(&id);
+                self.set_notice(plain_notice("Descarga pausada · Ctrl+P la reanuda."));
+            }
+            AppEvent::JobDone { id, path } => {
+                self.record_history("completada", id, Some(&path), "");
+                self.queue.set_done(id, path);
+                self.status_lines.remove(&id);
+                self.start_next();
+            }
+            AppEvent::JobFailed { id, error } => {
+                self.record_history("fallida", id, None, &error);
+                self.queue.set_error(id, error);
+                self.status_lines.remove(&id);
+                self.start_next();
+            }
+            AppEvent::JobCancelled { id } => {
+                // Una pausa cancelada también cuenta (Ctrl+X sobre ella).
+                let still_downloading = self.queue.find(id).is_some_and(|job| {
+                    matches!(job.status, JobStatus::Downloading | JobStatus::Paused)
+                });
+                if !still_downloading {
+                    return;
+                }
+                self.record_history("cancelada", id, None, "");
                 self.queue.set_cancelled(id);
                 self.status_lines.remove(&id);
                 self.set_notice(plain_notice("Descarga cancelada."));
@@ -691,6 +767,10 @@ impl UiState {
             }
             KeyCode::Char('x') if ctrl => {
                 self.cancel_active();
+                return;
+            }
+            KeyCode::Char('p') if ctrl => {
+                self.toggle_pause();
                 return;
             }
             KeyCode::Char('r') if ctrl => {
@@ -779,6 +859,7 @@ fn status_text(state: &UiState, job: &Job) -> String {
     match job.status {
         JobStatus::Queued => "En cola…".to_string(),
         JobStatus::Downloading => "Preparando…".to_string(),
+        JobStatus::Paused => "⏸ Pausada · Ctrl+P reanuda".to_string(),
         JobStatus::Done => format!("✓ {}", file_name_of(&job.path)),
         JobStatus::Error => format!("✗ {}", job.error),
         JobStatus::Cancelled => {
@@ -794,6 +875,7 @@ fn status_text(state: &UiState, job: &Job) -> String {
 fn status_color(status: JobStatus) -> Color {
     match status {
         JobStatus::Done => GREEN,
+        JobStatus::Paused => AMBER,
         JobStatus::Error | JobStatus::Cancelled => RED,
         _ => MUTED,
     }
@@ -802,6 +884,7 @@ fn status_color(status: JobStatus) -> Color {
 fn border_color(status: JobStatus) -> Color {
     match status {
         JobStatus::Downloading => CYAN,
+        JobStatus::Paused => AMBER,
         JobStatus::Done => GREEN,
         JobStatus::Error | JobStatus::Cancelled => RED,
         _ => BORDER,
@@ -997,15 +1080,19 @@ impl UiState {
     }
 
     fn footer_lines(&self, width: usize) -> Vec<Line<'static>> {
-        let bindings = [
+        let mut bindings = vec![
             ("Ctrl+Q", "Salir"),
             ("Ctrl+O", "Carpeta"),
             ("Ctrl+L", "Enlace"),
             ("Esc", "Limpiar"),
             ("Ctrl+X", "Cancelar"),
-            ("Ctrl+R", "Reintentar"),
-            ("Ctrl+W", "Limpiar cola"),
         ];
+        // Ctrl+P solo aparece cuando hay algo que pausar o reanudar.
+        if self.queue.active().is_some() {
+            bindings.push(("Ctrl+P", "Pausa"));
+        }
+        bindings.push(("Ctrl+R", "Reintentar"));
+        bindings.push(("Ctrl+W", "Limpiar cola"));
         let mut spans = vec![Span::styled("  ".to_string(), Style::new().bg(PANEL))];
         for (index, (keys, description)) in bindings.iter().enumerate() {
             if index > 0 {
@@ -1130,7 +1217,14 @@ fn event_loop(
         while let Ok(app_event) = state.event_rx.try_recv() {
             state.apply_event(app_event);
         }
+        // La cola se vuelca a disco cuando cambia (si `persist` viene activo).
+        state.maybe_save();
         if state.should_quit {
+            // Al salir: se pide cancelar lo pendiente (nada sigue descargando
+            // tras cerrar el terminal) y se guarda el estado final; los
+            // trabajos pendientes se reanudarán en el próximo arranque.
+            state.queue.cancel_all();
+            state.maybe_save();
             return Ok(());
         }
     }
@@ -1144,23 +1238,35 @@ pub fn run(config: &Config, initial_query: &str) -> Result<()> {
         &config.format,
         &config.quality,
         &config.cookies_from_browser,
+        config.retries,
     );
     let (event_tx, event_rx) = mpsc::channel();
     let (command_tx, command_rx) = mpsc::channel();
 
     // Hilo supervisor: ejecuta una descarga cada vez (política serial) y
     // notifica el resultado. Termina cuando el bucle principal suelta el canal.
+    // La pausa (Ctrl+P) viaja con la bandera `pause` del trabajo: al pedirse,
+    // el hilo detiene yt-dlp con SIGSTOP y confirma con `JobPaused`.
     let supervisor_downloader = downloader.clone();
     let supervisor_tx = event_tx.clone();
     std::thread::spawn(move || {
         while let Ok(command) = command_rx.recv() {
-            let Command::Download { id, url, cancel } = command;
+            let Command::Download {
+                id,
+                url,
+                cancel,
+                pause,
+            } = command;
             let result = supervisor_downloader.download(
                 &url,
                 &mut |progress| {
                     let _ = supervisor_tx.send(AppEvent::JobProgress { id, progress });
                 },
                 &cancel,
+                &pause,
+                &mut || {
+                    let _ = supervisor_tx.send(AppEvent::JobPaused { id });
+                },
             );
             let event = match result {
                 Ok(path) => AppEvent::JobDone { id, path },
@@ -1185,14 +1291,39 @@ pub fn run(config: &Config, initial_query: &str) -> Result<()> {
     let outcome = (|| -> Result<()> {
         let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))
             .context("no pude crear el terminal")?;
+        let mut queue = Queue::new();
+        let rutas = RutasEstado::en(&config::state_dir());
+        // La cola se recupera de `estado.toml`: los pendientes se reanudan
+        // solos; si el archivo está ilegible se arranca limpio y se avisa.
+        let mut notice =
+            plain_notice("Pega un enlace y pulsa Enter, o escribe para buscar en YouTube.");
+        if config.persist {
+            match state::load_estado(&rutas.estado) {
+                Ok(guardados) if !guardados.is_empty() => {
+                    let pendientes = state::restore(&mut queue, guardados);
+                    if pendientes > 0 {
+                        notice = plain_notice(&format!(
+                            "Sesión recuperada · {pendientes} descarga(s) pendiente(s) se reanudan."
+                        ));
+                    }
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    notice = plain_notice(&format!(
+                        "No pude leer el estado guardado ({err}); arranco con la cola vacía."
+                    ));
+                }
+            }
+        }
+        let saved_snapshot = state::estado_clave(queue.jobs()).ok();
         let mut state = UiState {
-            queue: Queue::new(),
+            queue,
             music_dir_label: config.short_dir(),
             downloader,
             input: String::new(),
             cursor: 0,
             focus: Focus::Input,
-            notice: plain_notice("Pega un enlace y pulsa Enter, o escribe para buscar en YouTube."),
+            notice,
             results: Vec::new(),
             results_visible: false,
             highlight: 0,
@@ -1202,7 +1333,12 @@ pub fn run(config: &Config, initial_query: &str) -> Result<()> {
             event_tx: event_tx.clone(),
             event_rx,
             command_tx,
+            persist: config.persist,
+            rutas,
+            saved_snapshot,
         };
+        // Lo que quedó pendiente se lanza en el primer ciclo del bucle.
+        state.start_next();
         if !initial_query.trim().is_empty() {
             state.start_search(initial_query.trim());
         }
@@ -1223,13 +1359,24 @@ pub fn run(config: &Config, initial_query: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::Ordering;
 
     fn state_with(queue: Queue) -> UiState {
+        // Las pruebas de UI no escriben estado: apuntan a una ruta que
+        // nadie usa y con `persist` apagado no se toca el disco.
+        state_with_persist(
+            queue,
+            false,
+            PathBuf::from("/tmp/synget-pruebas-sin-escribir"),
+        )
+    }
+
+    fn state_with_persist(queue: Queue, persist: bool, dir: PathBuf) -> UiState {
         let (event_tx, event_rx) = mpsc::channel();
         let (command_tx, _command_rx) = mpsc::channel();
         UiState {
             queue,
-            downloader: Downloader::new("/tmp/musica", "mp3", "192", ""),
+            downloader: Downloader::new("/tmp/musica", "mp3", "192", "", 3),
             music_dir_label: "~/Musica".to_string(),
             input: String::new(),
             cursor: 0,
@@ -1244,6 +1391,9 @@ mod tests {
             event_tx,
             event_rx,
             command_tx,
+            persist,
+            rutas: RutasEstado::en(&dir),
+            saved_snapshot: None,
         }
     }
 
@@ -1473,6 +1623,79 @@ mod tests {
             "1 trabajo(s) puesto(s) de nuevo en cola."
         );
         assert_eq!(state.queue.find(id).unwrap().status, JobStatus::Downloading);
+    }
+
+    #[test]
+    fn pausar_y_reanudar_desde_teclas() {
+        let mut state = state_with(Queue::new());
+        state.enqueue("https://youtu.be/aaa", "");
+        let id = state.queue.active().unwrap();
+        // Ctrl+P: pide la pausa (la bandera viaja al hilo supervisor)
+        state.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
+        assert_eq!(state.notice_text(), "Pausando la descarga…");
+        assert!(state.queue.find(id).unwrap().pause.load(Ordering::Relaxed));
+        // el supervisor confirma: yt-dlp quedó detenido con SIGSTOP
+        state.apply_event(AppEvent::JobPaused { id });
+        assert_eq!(state.queue.find(id).unwrap().status, JobStatus::Paused);
+        assert_eq!(state.notice_text(), "Descarga pausada · Ctrl+P la reanuda.");
+        // la bandera sigue activa: el hilo de descarga no debe recibir un
+        // SIGCONT hasta el segundo Ctrl+P
+        assert!(state.queue.find(id).unwrap().pause.load(Ordering::Relaxed));
+        // Ctrl+P otra vez: reanuda (la bandera se limpia; el hilo hace SIGCONT)
+        state.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
+        assert_eq!(state.notice_text(), "Reanudando la descarga…");
+        assert!(!state.queue.find(id).unwrap().pause.load(Ordering::Relaxed));
+        assert_eq!(state.queue.find(id).unwrap().status, JobStatus::Downloading);
+    }
+
+    #[test]
+    fn cancelar_sobre_una_pausa_y_ctrl_p_sin_descarga() {
+        // sin descarga activa, Ctrl+P avisa y no hace nada
+        let mut state = state_with(Queue::new());
+        state.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
+        assert_eq!(state.notice_text(), "No hay ninguna descarga que pausar.");
+
+        // Ctrl+X sobre una pausa: cancela y queda como cancelada
+        let mut state = state_with(Queue::new());
+        state.enqueue("https://youtu.be/aaa", "");
+        let id = state.queue.active().unwrap();
+        state.apply_event(AppEvent::JobPaused { id });
+        state.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL));
+        assert_eq!(state.notice_text(), "Cancelando la descarga activa…");
+        state.apply_event(AppEvent::JobCancelled { id });
+        assert_eq!(state.queue.find(id).unwrap().status, JobStatus::Cancelled);
+        // el aviso final lo pone start_next (no queda nada por descargar)
+        assert_eq!(state.notice_text(), "Terminado. 1 descarga(s) en ~/Musica");
+    }
+
+    #[test]
+    fn persiste_la_cola_y_registra_el_historial() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = state_with_persist(Queue::new(), true, dir.path().to_path_buf());
+        state.enqueue("https://youtu.be/aaa", "Canción");
+        let id = state.queue.active().unwrap();
+
+        // al guardar aparece estado.toml con el trabajo pendiente
+        state.maybe_save();
+        let cargados = state::load_estado(&state.rutas.estado).unwrap();
+        assert_eq!(cargados.len(), 1);
+        assert_eq!(cargados[0].estado, state::EstadoGuardado::Pendiente);
+
+        // sin cambios no se reescribe (el snapshot no cambia)
+        let antes = std::fs::read_to_string(&state.rutas.estado).unwrap();
+        state.maybe_save();
+        let despues = std::fs::read_to_string(&state.rutas.estado).unwrap();
+        assert_eq!(antes, despues);
+
+        // un resultado queda anotado en historial.jsonl
+        state.apply_event(AppEvent::JobDone {
+            id,
+            path: "/tmp/aaa.mp3".into(),
+        });
+        state.maybe_save();
+        assert_eq!(state::history_len(&state.rutas.historial).unwrap(), 1);
+        let cargados = state::load_estado(&state.rutas.estado).unwrap();
+        assert_eq!(cargados[0].estado, state::EstadoGuardado::Completada);
     }
 
     #[test]

@@ -23,6 +23,7 @@ ejemplos:
   synget URL1 URL2 URL3           varias descargas seguidas
   synget -f opus -q 128 URL       descarga en opus a 128 kbps
   synget --doctor                 comprueba tu entorno y la configuración
+  synget --doctor --json          informe técnico para scripts
   synget --generate-completion bash   completado para tu shell
 
 configuración: $XDG_CONFIG_HOME/synget/config.toml
@@ -66,6 +67,10 @@ struct Cli {
     #[arg(long = "doctor", action = ArgAction::SetTrue)]
     doctor: bool,
 
+    /// con --doctor: vuelca el informe como JSON técnico para scripts
+    #[arg(long = "json", action = ArgAction::SetTrue)]
+    json: bool,
+
     /// vuelca el script de completado para tu shell y sal (bash, zsh, fish…)
     #[arg(long = "generate-completion", value_name = "SHELL")]
     generate_completion: Option<Shell>,
@@ -92,6 +97,9 @@ fn format_parser() -> PossibleValuesParser {
 /// Descarga directa sin interfaz: una URL por línea con su progreso.
 fn download_cli(urls: &[String], config: &config::Config) -> i32 {
     let cancel = Arc::new(AtomicBool::new(false));
+    // En modo directo no hay pausa (Ctrl+P es solo de la interfaz); la
+    // bandera viaja siempre apagada y el callback no hace nada.
+    let pause = Arc::new(AtomicBool::new(false));
     install_ctrlc_handler();
 
     let downloader = Downloader::new(
@@ -99,6 +107,7 @@ fn download_cli(urls: &[String], config: &config::Config) -> i32 {
         &config.format,
         &config.quality,
         &config.cookies_from_browser,
+        config.retries,
     );
 
     let total = urls.len();
@@ -140,9 +149,11 @@ fn download_cli(urls: &[String], config: &config::Config) -> i32 {
                     }
                 }
                 // La cancelación (Ctrl+C) la gestiona la bandera `cancel`: el
-                //Downloader la comprueba en cada línea de progreso y mata yt-dlp.
+                // Downloader la comprueba en cada vuelta y mata el árbol.
             },
             &cancel,
+            &pause,
+            &mut || {},
         );
 
         match result {
@@ -186,7 +197,7 @@ pub fn main() -> i32 {
     }
 
     if cli.doctor {
-        return doctor::run();
+        return doctor::run(cli.json);
     }
 
     let loaded = match config::load() {

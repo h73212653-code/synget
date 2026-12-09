@@ -112,13 +112,21 @@ fn descarga_conversión_y_sin_duplicados() {
         "mp3",
         "0", // máxima calidad
         "",
+        3,
     );
     let cancel = Arc::new(AtomicBool::new(false));
+    let pause = Arc::new(AtomicBool::new(false));
 
     // Primera descarga: archivo fresco → descarga + conversión a mp3.
     let mut vistos = Vec::new();
     let path = downloader
-        .download(&url, &mut |progress| vistos.push(progress), &cancel)
+        .download(
+            &url,
+            &mut |progress| vistos.push(progress),
+            &cancel,
+            &pause,
+            &mut || {},
+        )
         .expect("la descarga debería funcionar");
     assert!(path.exists(), "el archivo final existe: {}", path.display());
     assert_eq!(path.extension().unwrap(), "mp3", "ffmpeg convirtió a mp3");
@@ -138,8 +146,9 @@ fn descarga_conversión_y_sin_duplicados() {
     // Segunda descarga: el archivo ya existe → yt-dlp lo salta y devuelve la
     // misma ruta (decisión documentada: nunca sobrescribir ni duplicar).
     let cancel2 = Arc::new(AtomicBool::new(false));
+    let pause2 = Arc::new(AtomicBool::new(false));
     let path2 = downloader
-        .download(&url, &mut |_| {}, &cancel2)
+        .download(&url, &mut |_| {}, &cancel2, &pause2, &mut || {})
         .expect("re-descargar un archivo existente no falla");
     assert_eq!(path, path2, "devuelve la ruta existente, sin duplicados");
 }

@@ -23,6 +23,16 @@ quality = "192"
 # "firefox", "chrome", "chromium", "brave", "edge"… Déjalo vacío para no usarlas.
 cookies_from_browser = ""
 
+# Guardar la cola y el historial entre sesiones (estado.toml e historial.jsonl
+# en ~/.config/synget/). Con true, los trabajos pendientes se reanudan solos
+# al reabrir SYNGET. Ponlo en false para no escribir nada en disco.
+persist = true
+
+# Reintentos que yt-dlp hace por descarga (0–10) al cortar la conexión o al
+# reanudar trozos. SYNGET lo pasa a --retries y --fragment-retries.
+retries = 3
+
 # Variables de entorno equivalentes (ganan a este archivo):
-#   SYNGET_MUSIC_DIR, SYNGET_FORMAT, SYNGET_QUALITY, SYNGET_COOKIES_FROM_BROWSER
+#   SYNGET_MUSIC_DIR, SYNGET_FORMAT, SYNGET_QUALITY, SYNGET_COOKIES_FROM_BROWSER,
+#   SYNGET_PERSIST, SYNGET_RETRIES
 # Ejemplo: SYNGET_MUSIC_DIR="~/Otra" synget

@@ -69,7 +69,7 @@ Opciones de la CLI:
 | `-q, --quality` | kbps (32–320 para mp3); `0` = máxima calidad |
 | `-o, --output-dir` | carpeta de destino (ignora `music_dir`) |
 | `--cookies-from-browser` | `firefox`, `chrome`… si YouTube pide verificación |
-| `--doctor` | comprueba yt-dlp, ffmpeg, configuración y permisos |
+| `--doctor` | comprueba yt-dlp, ffmpeg, configuración y permisos (`--json` para salida JSON) |
 | `--generate-completion` | vuelca el script de completado (`bash`, `zsh`, `fish`, `powershell`, `elvish`) |
 | `-V, --version` | versión |
 
@@ -80,6 +80,7 @@ En la interfaz:
 | `Enter` | Buscar, o descargar el enlace pegado |
 | `Enter` en un resultado | Añadirlo a la cola |
 | `Ctrl+X` | Cancelar la descarga activa (o el trabajo en cola) |
+| `Ctrl+P` | Pausar / reanudar la descarga activa |
 | `Ctrl+R` | Reintentar los trabajos fallados o cancelados |
 | `Ctrl+W` | Quitar de la cola los trabajos ya terminados |
 | `Ctrl+O` | Abrir la carpeta de música |
@@ -111,12 +112,19 @@ además, con una sola descarga activa el progreso se lee mejor.
 
 - Si pegas un enlace que **ya está en la cola o descargándose**, se ignora
   (nada de duplicados).
+- `Ctrl+P` pausa y reanuda la descarga activa: se detiene yt-dlp **y todo su
+  árbol de procesos** (sin conexiones colgadas ni hijos huérfanos).
 - `Ctrl+X` cancela la descarga activa en cuanto yt-dlp puede cortar la
-  conexión (mata el proceso hijo); `Ctrl+R` reintenta los trabajos con error
-  o cancelados; `Ctrl+W` limpia la lista de terminado.
+  conexión (mata el árbol de procesos completo); `Ctrl+R` reintenta los
+  trabajos con error o cancelados; `Ctrl+W` limpia la lista de terminado.
 - **Si el archivo ya existe, no se vuelve a descargar ni se sobrescribe**:
   el trabajo se marca como completado con el archivo viejo. Evita duplicados
   por títulos repetidos; borra el archivo si quieres forzar una nueva copia.
+- **La cola sobrevive a cerrar SYNGET**: los trabajos pendientes se guardan
+  en `~/.config/synget/estado.toml` y se reanudan solos al reabrir (con un
+  aviso en la interfaz). Cada descarga terminada, fallida o cancelada queda
+  anotada en `~/.config/synget/historial.jsonl`. Se puede desactivar con
+  `persist = false`.
 
 ## Configuración
 
@@ -128,6 +136,8 @@ music_dir = "~/Musica"
 format = "mp3"      # mp3, m4a u opus
 quality = "192"     # kbps para mp3; "0" = VBR de máxima calidad
 cookies_from_browser = ""   # "firefox", "chrome"… si YouTube pide verificación
+persist = true      # guardar la cola y el historial entre sesiones
+retries = 3         # reintentos de yt-dlp (0–10) al cortar la conexión
 ```
 
 SYNGET valida la configuración al arrancar: un `format` no admitido, una
@@ -139,11 +149,13 @@ Orden de prioridad, de menor a mayor:
 1. Valores predeterminados.
 2. El archivo `config.toml`.
 3. Variables de entorno: `SYNGET_MUSIC_DIR`, `SYNGET_FORMAT`,
-   `SYNGET_QUALITY`, `SYNGET_COOKIES_FROM_BROWSER`.
+   `SYNGET_QUALITY`, `SYNGET_COOKIES_FROM_BROWSER`, `SYNGET_PERSIST`,
+   `SYNGET_RETRIES`.
 4. Opciones de la CLI (`--format`, `--quality`, `--output-dir`, …).
 
 Ejecuta `synget --doctor` para ver la configuración resuelta y comprobar
-yt-dlp, ffmpeg, la configuración y los permisos de la carpeta de destino.
+yt-dlp, ffmpeg, la configuración y los permisos de la carpeta de destino
+(`--doctor --json` lo mismo, en JSON, solo con datos técnicos).
 
 ## Detalles
 

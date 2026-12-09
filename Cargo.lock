@@ -1587,7 +1587,7 @@ dependencies = [
 
 [[package]]
 name = "synget"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1595,6 +1595,7 @@ dependencies = [
  "crossterm",
  "ctrlc",
  "dirs",
+ "libc",
  "ratatui",
  "serde_json",
  "tempfile",

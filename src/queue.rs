@@ -15,6 +15,9 @@ use std::sync::Arc;
 pub enum JobStatus {
     Queued,
     Downloading,
+    /// Pausada por el usuario (Ctrl+P): yt-dlp quedó detenido y la descarga
+    /// se reanudará desde donde iba (yt-dlp conserva el archivo parcial).
+    Paused,
     Done,
     Error,
     Cancelled,
@@ -25,10 +28,20 @@ impl JobStatus {
         match self {
             JobStatus::Queued => "En cola…",
             JobStatus::Downloading => "descargando",
+            JobStatus::Paused => "pausada",
             JobStatus::Done => "terminado",
             JobStatus::Error => "error",
             JobStatus::Cancelled => "cancelada",
         }
+    }
+
+    /// Estados que cuentan como «pendientes» (bloquean duplicados y se
+    /// retoman al reanudar la sesión).
+    pub fn is_pending(&self) -> bool {
+        matches!(
+            self,
+            JobStatus::Queued | JobStatus::Downloading | JobStatus::Paused
+        )
     }
 }
 
@@ -46,6 +59,9 @@ pub struct Job {
     pub cancel_requested: bool,
     /// Bandera que el hilo de descarga comprueba en cada progreso.
     pub cancel: Arc<AtomicBool>,
+    /// Bandera de pausa (Ctrl+P): el hilo detiene yt-dlp y el trabajo
+    /// vuelve a [`JobStatus::Paused`].
+    pub pause: Arc<AtomicBool>,
 }
 
 /// Resultado de pedir una cancelación (Ctrl+X).
@@ -105,9 +121,10 @@ impl Queue {
         if url.is_empty() {
             return None;
         }
-        let duplicated = self.jobs.iter().any(|job| {
-            job.url == url && matches!(job.status, JobStatus::Queued | JobStatus::Downloading)
-        });
+        let duplicated = self
+            .jobs
+            .iter()
+            .any(|job| job.url == url && job.status.is_pending());
         if duplicated {
             return None;
         }
@@ -129,15 +146,30 @@ impl Queue {
             eta: String::new(),
             cancel_requested: false,
             cancel: Arc::new(AtomicBool::new(false)),
+            pause: Arc::new(AtomicBool::new(false)),
         });
         Some(id)
     }
 
-    /// Trabajo en descarga activa (si hay), por la política serial.
+    /// El mayor id usado (para no repetir ids al restaurar una sesión).
+    pub fn next_id(&self) -> usize {
+        self.next_id
+    }
+
+    /// Carga un trabajo restaurado de una sesión anterior (sin pasar por
+    /// [`Queue::enqueue`]: el estado y los ids ya vienen decididos).
+    pub fn restore(&mut self, job: Job) {
+        self.next_id = self.next_id.max(job.id + 1);
+        self.jobs.push(job);
+    }
+
+    /// Trabajo en descarga activa (si hay), por la política serial. Una
+    /// descarga pausada sigue ocupando el hueco: su hilo de descarga vive
+    /// bloqueado dentro de yt-dlp y solo se reanuda con SIGCONT.
     pub fn active(&self) -> Option<usize> {
         self.jobs
             .iter()
-            .find(|job| job.status == JobStatus::Downloading)
+            .find(|job| matches!(job.status, JobStatus::Downloading | JobStatus::Paused))
             .map(|job| job.id)
     }
 
@@ -167,7 +199,8 @@ impl Queue {
         Some(id)
     }
 
-    /// Ctrl+X: cancela la descarga activa o el primer trabajo en cola.
+    /// Ctrl+X: cancela la descarga activa (también la pausada) o el primer
+    /// trabajo en cola.
     pub fn cancel(&mut self) -> CancelOutcome {
         if let Some(id) = self.active() {
             if let Some(job) = self.find_mut(id) {
@@ -186,6 +219,55 @@ impl Queue {
         CancelOutcome::Nothing
     }
 
+    /// Ctrl+P con descarga activa: pide la pausa (el hilo de descarga detiene
+    /// yt-dlp y notifica [`JobStatus::Paused`]). Devuelve si había activa.
+    pub fn pause_active(&mut self) -> bool {
+        if let Some(id) = self.active() {
+            if let Some(job) = self.find_mut(id) {
+                job.pause.store(true, Ordering::Relaxed);
+            }
+            return true;
+        }
+        false
+    }
+
+    /// Ctrl+P sobre una pausa: la reanuda. El hilo de descarga sigue vivo
+    /// dentro de yt-dlp (que quedó detenido con SIGSTOP); el bucle de
+    /// descargas continúa el proceso con SIGCONT, sin lanzar nada nuevo.
+    pub fn resume_paused(&mut self) -> Option<usize> {
+        let id = self
+            .jobs
+            .iter()
+            .find(|job| job.status == JobStatus::Paused)
+            .map(|job| job.id)?;
+        if let Some(job) = self.find_mut(id) {
+            job.status = JobStatus::Downloading;
+            job.pause.store(false, Ordering::Relaxed);
+        }
+        Some(id)
+    }
+
+    /// La interfaz confirma que yt-dlp quedó detenido (SIGSTOP enviado).
+    /// La bandera de pausa SE QUEDA ACTIVADA: el bucle de descargas la ve
+    /// cada 100 ms y si la limpiara aquí mandaría SIGCONT al instante. Se
+    /// apaga en [`Self::resume_paused`] (el segundo Ctrl+P).
+    pub fn set_paused(&mut self, id: usize) {
+        if let Some(job) = self.find_mut(id) {
+            job.status = JobStatus::Paused;
+        }
+    }
+
+    /// Al salir de la interfaz: marca la bandera de cancelación en todos los
+    /// trabajos sin terminar para que nada siga descargando.
+    pub fn cancel_all(&mut self) {
+        for job in &mut self.jobs {
+            if job.status.is_pending() {
+                job.cancel_requested = true;
+                job.cancel.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+
     /// Ctrl+R: vuelve a encolar los trabajos fallados o cancelados.
     /// Devuelve cuántos se reintentaron.
     pub fn retry_failed(&mut self) -> usize {
@@ -199,6 +281,7 @@ impl Queue {
                 job.eta.clear();
                 job.cancel_requested = false;
                 job.cancel.store(false, Ordering::Relaxed);
+                job.pause.store(false, Ordering::Relaxed);
                 retried += 1;
             }
         }
@@ -409,5 +492,96 @@ mod tests {
     fn etiquetas_de_estado() {
         assert_eq!(JobStatus::Queued.label(), "En cola…");
         assert_eq!(JobStatus::Done.label(), "terminado");
+        assert_eq!(JobStatus::Paused.label(), "pausada");
+    }
+
+    #[test]
+    fn pausar_y_reanudar_conserva_el_hueco_serial() {
+        let mut queue = Queue::new();
+        queue.enqueue("https://youtu.be/aaa", "");
+        queue.enqueue("https://youtu.be/bbb", "");
+        let first = queue.start_next().unwrap();
+        // Ctrl+P con descarga activa: pide la pausa y la confirma el hilo
+        assert!(queue.pause_active());
+        assert!(queue.find(first).unwrap().pause.load(Ordering::Relaxed));
+        queue.set_paused(first);
+        assert_eq!(queue.find(first).unwrap().status, JobStatus::Paused);
+        // la bandera de pausa sigue activa hasta el segundo Ctrl+P: si se
+        // limpiara aquí, el bucle de descargas mandaría SIGCONT al instante
+        assert!(queue.find(first).unwrap().pause.load(Ordering::Relaxed));
+        // la pausa ocupa el hueco serial: no arranca la segunda
+        assert_eq!(queue.start_next(), None);
+        assert_eq!(queue.find(2).unwrap().status, JobStatus::Queued);
+        // Ctrl+P de nuevo: reanuda la misma descarga (sin progreso nuevo)
+        queue.apply_progress(first, "Título", 42.0, "1MiB/s", "0:05");
+        assert_eq!(queue.resume_paused(), Some(first));
+        assert_eq!(queue.find(first).unwrap().status, JobStatus::Downloading);
+        assert_eq!(queue.find(first).unwrap().percent, 42.0);
+        // sin pausadas: no hay nada que reanudar
+        assert_eq!(queue.resume_paused(), None);
+    }
+
+    #[test]
+    fn cancelar_una_pausada_pide_cancelacion() {
+        let mut queue = Queue::new();
+        queue.enqueue("https://youtu.be/aaa", "");
+        let id = queue.start_next().unwrap();
+        queue.pause_active();
+        queue.set_paused(id);
+        // una pausa cuenta como activa: Ctrl+X pide cancelar (la interfaz
+        // además mata el árbol detenido con SIGCONT+SIGKILL)
+        assert_eq!(queue.cancel(), CancelOutcome::CancelingActive);
+        assert!(queue.find(id).unwrap().cancel.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn cancelar_todo_al_salir() {
+        let mut queue = Queue::new();
+        queue.enqueue("https://youtu.be/aaa", ""); // id 1: activa
+        queue.enqueue("https://youtu.be/bbb", ""); // id 2: en cola
+        queue.enqueue("https://youtu.be/ccc", ""); // id 3: terminado
+        let first = queue.start_next().unwrap();
+        queue.find_mut(3).unwrap().status = JobStatus::Done;
+        queue.cancel_all();
+        // lo pendiente pidió cancelación…
+        assert!(queue.find(first).unwrap().cancel.load(Ordering::Relaxed));
+        assert!(queue.find(2).unwrap().cancel_requested); // el de la cola
+                                                          // …y lo terminado no se toca
+        assert!(!queue.find(3).unwrap().cancel_requested);
+    }
+
+    #[test]
+    fn pausada_cuenta_como_pendiente() {
+        let mut queue = Queue::new();
+        queue.enqueue("https://youtu.be/aaa", "");
+        let id = queue.start_next().unwrap();
+        queue.pause_active();
+        queue.set_paused(id);
+        assert!(JobStatus::Paused.is_pending());
+        // una URL pausada sigue bloqueando duplicados
+        assert_eq!(queue.enqueue("https://youtu.be/aaa", ""), None);
+    }
+
+    #[test]
+    fn restaurar_actualiza_el_contador_de_ids() {
+        let mut queue = Queue::new();
+        let job = Job {
+            id: 7,
+            url: "https://youtu.be/viejo".to_string(),
+            title: "Viejo".to_string(),
+            status: JobStatus::Queued,
+            path: None,
+            error: String::new(),
+            percent: 0.0,
+            speed: String::new(),
+            eta: String::new(),
+            cancel_requested: false,
+            cancel: Arc::new(AtomicBool::new(false)),
+            pause: Arc::new(AtomicBool::new(false)),
+        };
+        queue.restore(job);
+        assert_eq!(queue.next_id(), 8);
+        // los ids nuevos no pisan el restaurado
+        assert_eq!(queue.enqueue("https://youtu.be/nuevo", ""), Some(8));
     }
 }
