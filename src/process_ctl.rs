@@ -54,8 +54,10 @@ pub const fn pause_soportada() -> bool {
 pub struct Grupo {
     #[cfg(unix)]
     pid: i32,
+    /// Handle nativo del job object: en windows-sys `HANDLE` es un puntero
+    /// opaco (`*mut c_void`), no un entero.
     #[cfg(windows)]
-    job: usize,
+    job: windows_sys::Win32::Foundation::HANDLE,
 }
 
 /// Envuelve el handle nativo del job object de Windows (lo cierra al
@@ -64,7 +66,7 @@ pub struct Grupo {
 impl Drop for Grupo {
     fn drop(&mut self) {
         unsafe {
-            windows_sys::Win32::Foundation::CloseHandle(self.job as _);
+            windows_sys::Win32::Foundation::CloseHandle(self.job);
         }
     }
 }
@@ -87,7 +89,7 @@ impl Grupo {
             let ok = unsafe {
                 windows_sys::Win32::System::JobObjects::AssignProcessToJobObject(
                     job,
-                    child.as_raw_handle() as _,
+                    child.as_raw_handle(),
                 )
             };
             if ok == 0 {
@@ -97,7 +99,7 @@ impl Grupo {
                 }
                 return Err(err);
             }
-            Ok(Grupo { job: job as usize })
+            Ok(Grupo { job })
         }
     }
 
@@ -145,16 +147,19 @@ impl Grupo {
         }
         #[cfg(windows)]
         {
+            // sin pausa en Windows: «detenido» nunca llega como true
+            let _ = detenido;
             unsafe {
-                windows_sys::Win32::System::JobObjects::TerminateJobObject(self.job as _, 1);
+                windows_sys::Win32::System::JobObjects::TerminateJobObject(self.job, 1);
             }
         }
     }
 }
 
 /// Crea el job object de Windows con `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
+/// Devuelve su handle nativo (`HANDLE`, un puntero opaco).
 #[cfg(windows)]
-unsafe fn crear_job() -> io::Result<isize> {
+unsafe fn crear_job() -> io::Result<windows_sys::Win32::Foundation::HANDLE> {
     use std::mem;
     use windows_sys::Win32::System::JobObjects::{
         CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
@@ -162,7 +167,7 @@ unsafe fn crear_job() -> io::Result<isize> {
     };
 
     let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
-    if job == 0 {
+    if job.is_null() {
         return Err(io::Error::last_os_error());
     }
 
