@@ -30,9 +30,15 @@ libc = "0.2"
 [target.'cfg(windows)'.dependencies]
 # Job Objects: el hijo vive en un «trabajo» que se cierra (y lo mata todo)
 # al cancelar o al morir SYNGET. Sin huérfanos tampoco en Windows.
+# Las features extra las exige la firma de la API de windows-sys:
+#  - Win32_Security: CreateJobObjectW referencia SECURITY_ATTRIBUTES.
+#  - Win32_System_Threading: JOBOBJECT_EXTENDED_LIMIT_INFORMATION lleva
+#    un campo IO_COUNTERS y solo se define con esa feature activa.
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
+    "Win32_Security",
     "Win32_System_JobObjects",
+    "Win32_System_Threading",
 ] }
 
 [profile.release]
