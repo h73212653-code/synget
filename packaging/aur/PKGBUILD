@@ -1,0 +1,54 @@
+# Maintainer: h73212653 <h73212653@users.noreply.github.com>
+# Paquete AUR de SYNGET: se compila desde la fuente del tag anunciado, sin
+# binarios intermedios. Las descargas de crates ocurren en prepare(), que es
+# donde makepkg permite red; el build es offline y respeta Cargo.lock.
+pkgname=synget
+pkgver=2.4.0
+pkgrel=1
+pkgdesc="Descarga música de YouTube al terminal (TUI) con yt-dlp y ffmpeg"
+arch=('x86_64' 'aarch64')
+url="https://github.com/h73212653-code/synget"
+license=('MIT')
+depends=('gcc-libs' 'ffmpeg' 'yt-dlp')
+makedepends=('cargo')
+optdepends=(
+    'nodejs: runtime de JavaScript que yt-dlp usa para descifrar YouTube'
+    'deno: alternativa a nodejs para ese mismo descifrado'
+)
+source=("git+${url}.git#tag=v${pkgver}")
+sha256sums=('SKIP')  # el tag viene del repositorio oficial del proyecto
+
+prepare() {
+    cd "$pkgname"
+    cargo fetch --locked
+}
+
+build() {
+    cd "$pkgname"
+    cargo build --release --locked --offline
+}
+
+check() {
+    cd "$pkgname"
+    cargo test --locked --offline
+}
+
+package() {
+    cd "$pkgname"
+    install -Dm755 target/release/synget "$pkgdir/usr/bin/synget"
+    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+
+    # Completados para los tres shells soportados, en las rutas estándar de
+    # Arch; se generan con el propio binario recién compilado.
+    install -d "$pkgdir/usr/share/bash-completion/completions" \
+               "$pkgdir/usr/share/zsh/site-functions" \
+               "$pkgdir/usr/share/fish/vendor_completions.d"
+    target/release/synget --generate-completion bash \
+        > "$pkgdir/usr/share/bash-completion/completions/synget"
+    target/release/synget --generate-completion zsh \
+        > "$pkgdir/usr/share/zsh/site-functions/_synget"
+    target/release/synget --generate-completion fish \
+        > "$pkgdir/usr/share/fish/vendor_completions.d/synget.fish"
+
+    install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+}

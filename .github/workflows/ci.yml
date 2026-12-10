@@ -51,11 +51,13 @@ jobs:
       - name: Instalar toolchain de Rust
         uses: dtolnay/rust-toolchain@stable
 
-      # install.sh exige ffmpeg y yt-dlp; ubuntu-latest no los trae.
-      - name: Dependencias de prueba (ffmpeg, yt-dlp)
+      # install.sh exige ffmpeg y yt-dlp; ubuntu-latest no los trae. Zsh y
+      # fish se instalan para que la prueba de humo valide de verdad los
+      # scripts de completado con «zsh -n» y «fish -n».
+      - name: Dependencias de prueba (ffmpeg, yt-dlp, shells)
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq ffmpeg
+          sudo apt-get install -y -qq ffmpeg zsh fish
           sudo curl -fsSL https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp \
             -o /usr/local/bin/yt-dlp
           sudo chmod a+rx /usr/local/bin/yt-dlp

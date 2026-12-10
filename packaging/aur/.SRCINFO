@@ -1,0 +1,18 @@
+pkgbase = synget
+	pkgdesc = Descarga música de YouTube al terminal (TUI) con yt-dlp y ffmpeg
+	pkgver = 2.4.0
+	pkgrel = 1
+	url = https://github.com/h73212653-code/synget
+	arch = x86_64
+	arch = aarch64
+	license = MIT
+	makedepends = cargo
+	depends = gcc-libs
+	depends = ffmpeg
+	depends = yt-dlp
+	optdepends = nodejs: runtime de JavaScript que yt-dlp usa para descifrar YouTube
+	optdepends = deno: alternativa a nodejs para ese mismo descifrado
+	source = git+https://github.com/h73212653-code/synget.git#tag=v2.4.0
+	sha256sums = SKIP
+
+pkgname = synget

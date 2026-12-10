@@ -4,8 +4,13 @@
 # Verifica que:
 #   1. install.sh funciona en un HOME temporal sin instalaciones previas;
 #   2. el binario instalado responde (--version, --help, --doctor);
-#   3. ejecutar install.sh dos veces no rompe la instalación (idempotencia);
-#   4. sin ffmpeg ni yt-dlp en el PATH, install.sh falla con un mensaje claro.
+#   3. los completados de bash/zsh/fish se instalan y sus scripts son válidos
+#      (bash -n, zsh -n y fish -n cuando esos shells existen en el runner);
+#   4. ejecutar install.sh dos veces no rompe la instalación (idempotencia,
+#      incluidas las líneas de .bashrc/.zshrc: nunca se duplican);
+#   5. sin ffmpeg ni yt-dlp en el PATH, install.sh falla con un mensaje claro;
+#   6. --uninstall quita binario, completados y líneas de rc, y respeta
+#      ~/.config/synget; --purge lo borra. Desinstalar no necesita cargo.
 #
 # Uso: bash tests/install_smoke.sh   (requiere cargo, ffmpeg y yt-dlp)
 set -euo pipefail
@@ -29,21 +34,20 @@ RUSTUP_HOME="${RUSTUP_HOME:-$REAL_HOME/.rustup}"
 CARGO_HOME="${CARGO_HOME:-$REAL_HOME/.cargo}"
 export RUSTUP_HOME CARGO_HOME
 
+fail() { echo "FALLO: $*" >&2; exit 1; }
+
 echo "== 1. instalación limpia =="
-HOME="$FAKE_HOME" bash "$REPO/install.sh"
+HOME="$FAKE_HOME" SHELL=/bin/bash bash "$REPO/install.sh"
 
 LAUNCHER="$FAKE_HOME/.local/bin/synget"
-if [ ! -x "$LAUNCHER" ]; then
-    echo "FALLO: el binario no existe en ~/.local/bin" >&2
-    exit 1
-fi
+[ -x "$LAUNCHER" ] || fail "el binario no existe en ~/.local/bin"
 
 echo "== 2. el binario funciona =="
 VERSION_OUT="$("$LAUNCHER" --version)"
 echo "   $VERSION_OUT"
 case "$VERSION_OUT" in
     synget*) ;;
-    *) echo "FALLO: --version no responde como se esperaba" >&2; exit 1 ;;
+    *) fail "--version no responde como se esperaba" ;;
 esac
 
 "$LAUNCHER" --help >/dev/null
@@ -64,11 +68,50 @@ DOCTOR_OUT="$(
     fi
 }
 
-echo "== 3. reinstalación no rompe nada =="
-HOME="$FAKE_HOME" bash "$REPO/install.sh" >/dev/null
-"$LAUNCHER" --version >/dev/null
+echo "== 3. completados instalados y sintaxis válida =="
+BASH_COMP="$FAKE_HOME/.local/share/bash-completion/completions/synget"
+ZSH_COMP="$FAKE_HOME/.zfunc/_synget"
+FISH_COMP="$FAKE_HOME/.config/fish/completions/synget.fish"
+[ -s "$BASH_COMP" ] || fail "falta el completado de bash"
+[ -s "$ZSH_COMP" ] || fail "falta el completado de zsh"
+[ -s "$FISH_COMP" ] || fail "falta el completado de fish"
 
-echo "== 4. sin ffmpeg ni yt-dlp, install.sh avisa =="
+# Que el fichero generado sea válido para su shell (no solo que exista).
+bash -n "$BASH_COMP" || fail "el script de completado de bash no pasa bash -n"
+head -1 "$ZSH_COMP" | grep -q "#compdef synget" || fail "el zsh::_synget debe declarar #compdef synget"
+grep -q "complete -c synget" "$FISH_COMP" || fail "el fish no menciona synget"
+if command -v zsh >/dev/null 2>&1; then
+    zsh -n "$ZSH_COMP" || fail "el script de completado de zsh no pasa zsh -n"
+else
+    echo "   (zsh no está en el PATH: se omite zsh -n)"
+fi
+if command -v fish >/dev/null 2>&1; then
+    fish -n "$FISH_COMP" || fail "el script de completado de fish no pasa fish -n"
+else
+    echo "   (fish no está en el PATH: se omite fish -n)"
+fi
+# La línea guardada de ~/.bashrc debe ser sintaxis bash válida.
+grep -q "synget" "$FAKE_HOME/.bashrc" || fail ".bashrc no carga el completado"
+bash -n "$FAKE_HOME/.bashrc" || fail ".bashrc quedó sintácticamente roto"
+
+echo "== 4. reinstalación no rompe nada ni duplica líneas =="
+HOME="$FAKE_HOME" SHELL=/bin/bash bash "$REPO/install.sh" >/dev/null
+"$LAUNCHER" --version >/dev/null
+[ -s "$BASH_COMP" ] && [ -s "$ZSH_COMP" ] && [ -s "$FISH_COMP" ] || fail "se perdieron completados"
+n_bashrc="$(grep -c "synget" "$FAKE_HOME/.bashrc")"
+[ "$n_bashrc" = 1 ] || fail ".bashrc duplicó la línea de synget ($n_bashrc)"
+
+# Con SHELL=zsh también se configura ~/.zshrc una sola vez.
+HOME="$FAKE_HOME" SHELL=/usr/bin/zsh bash "$REPO/install.sh" >/dev/null
+HOME="$FAKE_HOME" SHELL=/usr/bin/zsh bash "$REPO/install.sh" >/dev/null
+grep -q "zfunc" "$FAKE_HOME/.zshrc" || fail ".zshrc no añade fpath hacia ~/.zfunc"
+n_zshrc="$(grep -c "synget" "$FAKE_HOME/.zshrc")"
+[ "$n_zshrc" = 1 ] || fail ".zshrc duplicó la línea de synget ($n_zshrc)"
+if command -v zsh >/dev/null 2>&1; then
+    zsh -n "$FAKE_HOME/.zshrc" || fail ".zshrc quedó sintácticamente roto"
+fi
+
+echo "== 5. sin ffmpeg ni yt-dlp, install.sh avisa =="
 FAKE_BIN="$WORK/fakebin"
 mkdir -p "$FAKE_BIN" "$WORK/home2"
 # PATH mínimo: cargo sí está (el script compila), pero ni ffmpeg ni yt-dlp;
@@ -78,12 +121,30 @@ for tool in bash cargo dirname pwd install mkdir rm; do
 done
 BASH="$(command -v bash)"  # ruta absoluta: el PATH restringido no la tiene
 if PATH="$FAKE_BIN" HOME="$WORK/home2" "$BASH" "$REPO/install.sh" 2>"$WORK/err"; then
-    echo "FALLO: install.sh no debería funcionar sin ffmpeg/yt-dlp" >&2
-    exit 1
+    fail "install.sh no debería funcionar sin ffmpeg/yt-dlp"
 fi
-grep -q "ffmpeg" "$WORK/err" || {
-    echo "FALLO: el error no menciona ffmpeg" >&2
-    exit 1
-}
+grep -q "ffmpeg" "$WORK/err" || fail "el error no menciona ffmpeg"
 
-echo "OK: instalación desde cero verificada."
+echo "== 6. --uninstall limpia todo y respeta los datos =="
+# Datos que el usuario tiene derecho a conservar entre versiones.
+mkdir -p "$FAKE_HOME/.config/synget"
+echo "persist = false" > "$FAKE_HOME/.config/synget/config.toml"
+# Desinstalar no debe necesitar cargo ni ffmpeg: PATH pelado.
+if ! PATH="/usr/bin:/bin" HOME="$FAKE_HOME" "$BASH" "$REPO/install.sh" --uninstall >"$WORK/uninstall.out" 2>&1; then
+    cat "$WORK/uninstall.out" >&2
+    fail "--uninstall falló sin cadena de dependencias a mano"
+fi
+[ ! -e "$LAUNCHER" ] || fail "el binario sigue ahí tras --uninstall"
+[ ! -e "$BASH_COMP" ] || fail "queda el completado de bash"
+[ ! -e "$ZSH_COMP" ] || fail "queda el completado de zsh"
+[ ! -e "$FISH_COMP" ] || fail "queda el completado de fish"
+[ ! -e "$FAKE_HOME/.zfunc" ] || fail "queda la carpeta ~/.zfunc vacía"
+if grep -q "synget" "$FAKE_HOME/.bashrc"; then fail "--uninstall no quitó la línea de .bashrc"; fi
+if grep -q "synget" "$FAKE_HOME/.zshrc"; then fail "--uninstall no quitó la línea de .zshrc"; fi
+grep -q "persist = false" "$FAKE_HOME/.config/synget/config.toml" || fail "--uninstall borró datos del usuario"
+
+echo "== 7. --purge borra también la configuración =="
+PATH="/usr/bin:/bin" HOME="$FAKE_HOME" "$BASH" "$REPO/install.sh" --purge >/dev/null
+[ ! -e "$FAKE_HOME/.config/synget" ] || fail "--purge no borró ~/.config/synget"
+
+echo "OK: instalación, completados, desinstalación y purga verificados."
