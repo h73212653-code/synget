@@ -23,6 +23,9 @@ Para **usar** SYNGET solo necesitas:
 
 - `ffmpeg` (conversión y carátula)
 - `yt-dlp` (si YouTube pide cookies o verificación: `--cookies-from-browser`)
+- recomendable: un runtime de JavaScript (`node` o `deno`) — yt-dlp lo usa
+  para descifrar las firmas actuales de YouTube; sin él puede perder formatos
+  (`synget --doctor` comprueba este punto)
 
 Para **instalarlo** desde el código también necesitas el toolchain de Rust
 ([rustup](https://rustup.rs); probado con la 1.100).
@@ -34,8 +37,8 @@ del [release más reciente](https://github.com/h73212653-code/synget/releases)
 (`synget-<versión>-<target>.tar.gz` o `.zip`) y copia el binario a tu `PATH`:
 
 ```bash
-tar xzf synget-2.3.0-x86_64-unknown-linux-gnu.tar.gz
-install -m 0755 synget-2.3.0-x86_64-unknown-linux-gnu ~/.local/bin/synget
+tar xzf synget-2.4.0-x86_64-unknown-linux-gnu.tar.gz
+install -m 0755 synget-2.4.0-x86_64-unknown-linux-gnu ~/.local/bin/synget
 ```
 
 Cada release trae `SHA256SUMS.txt` (verificación con `sha256sum -c`) y
@@ -52,9 +55,33 @@ cd ~/synget
 ```
 
 El script comprueba que tengas `cargo`, `ffmpeg` y `yt-dlp`, compila en modo
-release y copia el binario a `~/.local/bin/synget`. Comprueba que
-`~/.local/bin` está en el `PATH`. Puedes ejecutarlo varias veces sin romper
-una instalación previa.
+release, copia el binario a `~/.local/bin/synget` e instala los **scripts de
+completado** para bash, zsh y fish en las rutas donde cada shell los busca
+(`~/.local/share/bash-completion/completions/`, `~/.zfunc/`,
+`~/.config/fish/completions/`); si tu `$SHELL` es bash o zsh añade además,
+una sola vez y con marca `# synget`, la línea que los carga en tu
+`~/.bashrc`/`~/.zshrc`. Comprueba que `~/.local/bin` está en el `PATH`.
+Puedes ejecutarlo varias veces sin romper una instalación previa.
+
+Para quitarlo:
+
+```bash
+./install.sh --uninstall   # borra binario, completados y líneas de rc; tus
+                           # datos (~/.config/synget) se conservan
+./install.sh --purge       # lo mismo y además borra la configuración
+```
+
+**AUR (Arch Linux)**: el PKGBUILD vive en [`packaging/aur/`](packaging/aur):
+compila desde el tag del release, respeta `Cargo.lock` sin red en el build,
+ejecuta `cargo test` y deja los completados en las rutas del sistema. En
+cuanto esté publicado en el AUR basta con:
+
+```bash
+yay -S synget     # o: paru -S synget
+```
+
+Mientras tanto puedes construirlo localmente desde esa carpeta con
+`makepkg -sri`.
 
 Si prefieres hacerlo a mano:
 
@@ -72,6 +99,8 @@ synget "https://youtu.be/..."   # descarga directa, sin interfaz
 synget URL1 URL2 URL3           # varias descargas seguidas
 synget -f opus -q 128 URL       # formato y calidad concretos
 synget -o ~/Otra\ carpeta URL   # otra carpeta de destino
+synget --proxy socks5://127.0.0.1:9050 URL   # sale por tu proxy (Tor p. ej.)
+synget --ascii                  # interfaz sin Unicode (terminales simples)
 synget --doctor                 # diagnostica tu entorno
 synget --generate-completion bash   # script de completado para tu shell
 synget --version                # versión instalada
@@ -86,7 +115,9 @@ Opciones de la CLI:
 | `-q, --quality` | kbps (32–320 para mp3); `0` = máxima calidad |
 | `-o, --output-dir` | carpeta de destino (ignora `music_dir`) |
 | `--cookies-from-browser` | `firefox`, `chrome`… si YouTube pide verificación |
-| `--doctor` | comprueba yt-dlp, ffmpeg, configuración y permisos (`--json` para salida JSON) |
+| `--proxy` | envía el tráfico de yt-dlp por un proxy (`http://`, `https://`, `socks4://`, `socks5://`, `socks5h://`) |
+| `--ascii` | interfaz sin glifos Unicode: barras con `#` y `-`, recuadros con `+`; para terminales o fuentes simples |
+| `--doctor` | comprueba yt-dlp, ffmpeg, su configuración (incluido el runtime JS de yt-dlp) y permisos (`--json` para salida JSON) |
 | `--generate-completion` | vuelca el script de completado (`bash`, `zsh`, `fish`, `powershell`, `elvish`) |
 | `-V, --version` | versión |
 
@@ -97,12 +128,13 @@ En la interfaz:
 | `Enter` | Buscar, o descargar el enlace pegado |
 | `Enter` en un resultado | Añadirlo a la cola |
 | `Ctrl+X` | Cancelar la descarga activa (o el trabajo en cola) |
-| `Ctrl+P` | Pausar / reanudar la descarga activa (solo unix; en Windows no hay parada de procesos) |
+| `Ctrl+P` | Pausar / reanudar: con descarga activa, unix congela yt-dlp y todo su árbol; donde no hay señales de parada (Windows) la pausa es «lógica» (termina el trabajo en curso y la cola espera). Sin descarga activa, pone la cola entera en pausa |
 | `Ctrl+R` | Reintentar los trabajos fallados o cancelados |
 | `Ctrl+W` | Quitar de la cola los trabajos ya terminados |
-| `Ctrl+O` | Abrir la carpeta de música |
+| `Ctrl+O` | Abrir la carpeta de música (explorador nativo: xdg-open/gio, open, start) |
 | `Ctrl+L` | Volver al cuadro de texto |
-| `Esc` | Limpiar búsqueda |
+| `Esc` | Limpiar búsqueda; cierra la lista de resultados y la ayuda |
+| `?` | Abrir/cerrar la ayuda superpuesta con todas las teclas (con la caja vacía; `Alt+?` siempre) |
 | `Ctrl+Q` | Salir |
 
 Edición tipo readline en la caja de entrada:
@@ -129,8 +161,15 @@ además, con una sola descarga activa el progreso se lee mejor.
 
 - Si pegas un enlace que **ya está en la cola o descargándose**, se ignora
   (nada de duplicados).
-- `Ctrl+P` pausa y reanuda la descarga activa: se detiene yt-dlp **y todo su
-  árbol de procesos** (sin conexiones colgadas ni hijos huérfanos).
+- `Ctrl+P` pausa y reanuda la descarga activa: en unix se detiene yt-dlp **y
+  todo su árbol de procesos** con `SIGSTOP` (sin conexiones colgadas ni hijos
+  huérfanos) y se reanuda con `SIGCONT` desde donde iba. Donde no existen las
+  señales de parada (Windows) la pausa es **«lógica»**: el trabajo en curso
+  termina y la cola no arranca ninguno nuevo hasta que vuelvas a pulsar
+  `Ctrl+P`.
+- **Sin descarga activa, `Ctrl+P` pone la cola entera en pausa**: puedes ir
+  enlazando canciones y quedan encoladas sin descargarse; al reanudar arranca
+  la primera pendiente.
 - `Ctrl+X` cancela la descarga activa en cuanto yt-dlp puede cortar la
   conexión (mata el árbol de procesos completo); `Ctrl+R` reintenta los
   trabajos con error o cancelados; `Ctrl+W` limpia la lista de terminado.
@@ -153,6 +192,7 @@ music_dir = "~/Musica"
 format = "mp3"      # mp3, m4a u opus
 quality = "192"     # kbps para mp3; "0" = VBR de máxima calidad
 cookies_from_browser = ""   # "firefox", "chrome"… si YouTube pide verificación
+proxy = ""          # p. ej. "socks5h://127.0.0.1:9050"; vacío = conexión directa
 persist = true      # guardar la cola y el historial entre sesiones
 retries = 3         # reintentos de yt-dlp (0–10) al cortar la conexión
 ```
@@ -166,8 +206,8 @@ Orden de prioridad, de menor a mayor:
 1. Valores predeterminados.
 2. El archivo `config.toml`.
 3. Variables de entorno: `SYNGET_MUSIC_DIR`, `SYNGET_FORMAT`,
-   `SYNGET_QUALITY`, `SYNGET_COOKIES_FROM_BROWSER`, `SYNGET_PERSIST`,
-   `SYNGET_RETRIES`.
+   `SYNGET_QUALITY`, `SYNGET_COOKIES_FROM_BROWSER`, `SYNGET_PROXY`,
+   `SYNGET_PERSIST`, `SYNGET_RETRIES`.
 4. Opciones de la CLI (`--format`, `--quality`, `--output-dir`, …).
 
 Ejecuta `synget --doctor` para ver la configuración resuelta y comprobar
@@ -184,7 +224,14 @@ yt-dlp, ffmpeg, la configuración y los permisos de la carpeta de destino
   conversión, permisos) y se muestra una pista concreta para resolverlos.
 - Si YouTube pide verificación («Sign in to confirm you're not a bot»), pon
   `cookies_from_browser = "firefox"` (o tu navegador) en la configuración.
-  Actualizar `yt-dlp` también suele resolverlo (p. ej. `pipx upgrade yt-dlp`).
+  Actualizar `yt-dlp` también suele resolverlo (p. ej. `pipx upgrade yt-dlp`;
+  en [SUPPORT.md](SUPPORT.md) hay órdenes para cada gestor de paquetes).
+- YouTube cifra sus firmas con JavaScript: yt-dlp lo descifra con `node` o
+  `deno`. Si no tienes ninguno, `--doctor` te avisa; instala uno (en Arch,
+  `sudo pacman -S nodejs`).
+- ¿Saliendo por proxy? `--proxy` (o `SYNGET_PROXY`, o `proxy` en el config)
+  vale para la búsqueda y la descarga. Con `socks5h://` hasta las consultas
+  DNS salen del proxy.
 
 ## Compatibilidad y límites
 

@@ -32,7 +32,15 @@ persist = true
 # reanudar trozos. SYNGET lo pasa a --retries y --fragment-retries.
 retries = 3
 
+# Envía el tráfico de búsqueda y descarga por un proxy (vacío = conexión
+# directa). yt-dlp entiende http://, https://, socks4://, socks5:// y
+# socks5h://. Ejemplo con Tor: proxy = "socks5h://127.0.0.1:9050"
+proxy = ""
+
 # Variables de entorno equivalentes (ganan a este archivo):
 #   SYNGET_MUSIC_DIR, SYNGET_FORMAT, SYNGET_QUALITY, SYNGET_COOKIES_FROM_BROWSER,
-#   SYNGET_PERSIST, SYNGET_RETRIES
+#   SYNGET_PROXY, SYNGET_PERSIST, SYNGET_RETRIES
 # Ejemplo: SYNGET_MUSIC_DIR="~/Otra" synget
+#
+# Bandera sin clave en este archivo: --ascii deja la interfaz sin glifos
+# Unicode (barras con # y -, recuadros con +) para terminales simples.

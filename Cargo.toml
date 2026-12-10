@@ -1,6 +1,6 @@
 [package]
 name = "synget"
-version = "2.3.0"
+version = "2.4.0"
 edition = "2021"
 description = "SYNGET · descarga música de YouTube al terminal"
 license = "MIT"

@@ -6,6 +6,60 @@ y el versionado, [SemVer](https://semver.org/lang/es/).
 
 ## [Sin publicar]
 
+## [2.4.0] - 2026-12-10
+
+### Añadido
+
+- **Completado de shell integrado**: `install.sh` instala los scripts de
+  bash, zsh y fish donde cada shell los busca y añade (una sola vez, marcada
+  con `# synget`) la línea que los carga en `~/.bashrc` o `~/.zshrc`. Se
+  quitan limpiamente con `install.sh --uninstall`; `--purge` borra además
+  `~/.config/synget`. CI valida los guiones generados con `bash -n`,
+  `zsh -n` y `fish -n` en shells reales.
+- **Paquete de AUR** (`packaging/aur/`): `PKGBUILD` + `.SRCINFO` que
+  compilan desde el tag anunciado (`cargo fetch` en `prepare`, build
+  `--locked --offline`, `cargo test` en `check`) y colocan binario, licencia,
+  documentación y completados en las rutas de Arch. Validado con `makepkg`
+  real.
+- **Ayuda superpuesta en la interfaz**: `?` (o `Alt+?` con la caja llena)
+  abre un recuadro con todas las teclas, opciones y rutas; se desplaza con
+  las flechas y se cierra con `Esc` o `?`.
+- **`--ascii`**: interfaz sin glifos Unicode — barras con `#` y `-`,
+  recuadros con `+`, pausa con `||` — para terminales simples o sin fuentes
+  con Unicode.
+- **`Ctrl+P` sin descarga activa pone la cola entera en pausa**: se pueden
+  seguir enlazando canciones y quedan encoladas sin descargarse hasta
+  reanudar.
+- **Proxy**: `--proxy URL`, `SYNGET_PROXY` o `proxy` en `config.toml`
+  (esquemas `http`, `https`, `socks4`, `socks5`, `socks5h` validados al
+  cargar). Se aplica igual a la búsqueda y a la descarga.
+- **`--doctor` ampliado**: comprueba el runtime de JavaScript que yt-dlp
+  necesita para descifrar YouTube (`node`/`deno`, avisa si falta) y detecta
+  el archivo de configuración propio de yt-dlp, recordando que synget
+  antepone sus opciones a las del usuario. JSON con las mismas claves.
+- **`Ctrl+O` multiplataforma**: abre la carpeta con el explorador nativo de
+  cada sistema (`xdg-open`/`gio` en Linux, `open` en macOS, `cmd start` en
+  Windows, que antes no abrían nada).
+- `SUPPORT.md` documenta las actualizaciones controladas de `yt-dlp` por
+  gestor, el rollback según el método de instalación (binario oficial,
+  tag + `install.sh`, caché de `yay`) y el empaquetado por distribución.
+- Banco de pruebas PTY nuevo (37 comprobaciones sobre la interfaz real:
+  descarga, cancelación, pausa real y de cola, ayuda, modo ASCII e
+  historial en disco) con yt-dlp falso y HOME aislado, sin tocar la red.
+
+### Cambiado
+
+- En Windows `Ctrl+P` ahora aplica una **pausa «lógica»**: en vez de solo
+  avisar, deja terminar el trabajo en curso y retiene la cola hasta volver
+  a pulsarlo (donde no hay `SIGSTOP`, la pausa actúa sobre la cola).
+- `Esc` cierra primero la ayuda si está abierta; la caja se limpia con la
+  ayuda cerrada.
+- `install.sh` instala completados además del binario y no duplica nunca
+  sus líneas en los archivos de rc; la prueba de humo cubre ahora
+  instalador, completados, desinstalación y purga (7 escenarios).
+- El aviso de ayuda del pie documenta `?`; `synget --help` incluye los
+  ejemplos nuevos (`--proxy`, `--ascii`).
+
 ## [2.3.0] - 2026-12-09
 
 ### Añadido
