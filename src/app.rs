@@ -36,14 +36,16 @@ use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
 use ratatui::backend::CrosstermBackend;
+use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
+use ratatui::symbols::border;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::Paragraph;
-use ratatui::Terminal;
+use ratatui::widgets::{Block, Clear, Paragraph};
+use ratatui::{Frame, Terminal};
 
 use crate::config::{self, Config};
 use crate::downloader::{DownloadError, Downloader, Progress, ProgressStatus, SearchResult};
-use crate::queue::{CancelOutcome, Job, JobStatus, Queue};
+use crate::queue::{CancelOutcome, Job, JobStatus, PauseOutcome, Queue};
 use crate::state::{self, EntradaHistorial, RutasEstado};
 use crate::util::{format_duration, is_url};
 
@@ -136,10 +138,36 @@ struct UiState {
     rutas: RutasEstado,
     /// Último texto volcado a `estado.toml`: si no cambió, no se reescribe.
     saved_snapshot: Option<String>,
+    /// Ayuda superpuesta visible ('?'); `help_scroll` desplaza su texto.
+    help_visible: bool,
+    help_scroll: usize,
+    /// --ascii: pintar con glifos ASCII para terminales simples.
+    ascii: bool,
 }
 
 fn plain_notice(text: &str) -> Vec<Span<'static>> {
     vec![Span::raw(text.to_string())]
+}
+
+/// Esquinas `+` (borde ASCII) para el modo --ascii: las esquinas redondeadas
+/// Unicode tampoco salen en terminales simples. `border::PLAIN` es exactamente
+/// eso: | - +.
+const BORDE_ASCII: border::Set = border::PLAIN;
+
+/// Sustituye los glifos que las terminales más simples no dibujan por
+/// equivalentes ASCII (--ascii). Se aplica solo al pintar la pantalla: por
+/// dentro, en el historial y en las pruebas el texto conserva su forma
+/// original (Latin-1 como «·» o «» sí lo traga cualquier terminal).
+fn ascii_text(text: &str) -> String {
+    text.replace('…', "...")
+        .replace('█', "#")
+        .replace('░', "-")
+        .replace('│', "|")
+        .replace('✓', "[v]")
+        .replace('✗', "[x]")
+        .replace('⏸', "||")
+        .replace('↑', "^")
+        .replace('↓', "v")
 }
 
 fn trunc(text: &str, width: usize) -> String {
@@ -384,9 +412,10 @@ impl UiState {
         }
     }
 
-    /// Arranca la siguiente descarga si no hay activa; si todo terminó, avisa.
+    /// Arranca la siguiente descarga si no hay activa y la cola no está en
+    /// pausa (Ctrl+P); si todo terminó, avisa.
     fn start_next(&mut self) {
-        if self.queue.active().is_some() {
+        if self.queue.active().is_some() || self.queue.pausa_pedida_activa() {
             return;
         }
         if let Some(id) = self.queue.start_next() {
@@ -541,14 +570,11 @@ impl UiState {
 
     // --------------------------------------------------------- acciones
 
+    /// Ctrl+O: abre la carpeta de música con el explorador nativo
+    /// ([`crate::process_ctl::abrir_carpeta`], que también vale en Windows y macOS).
     fn open_folder(&mut self) {
-        let result = std::process::Command::new("xdg-open")
-            .arg(&self.downloader.outdir)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn();
-        match result {
-            Ok(_) => {}
+        match crate::process_ctl::abrir_carpeta(&self.downloader.outdir) {
+            Ok(()) => {}
             Err(err) => {
                 self.set_notice(vec![
                     Span::styled(
@@ -576,26 +602,36 @@ impl UiState {
         }
     }
 
-    /// Ctrl+P: pausa la descarga activa (el hilo detiene yt-dlp con SIGSTOP)
-    /// o reanuda la pausada (el hilo la continúa con SIGCONT).
-    ///
-    /// En plataformas sin parada de procesos (Windows) no hay pausa que
-    /// pedir: se avisa y se sugiere cancelar.
+    /// Ctrl+P: pausar o reanudar. Con descarga activa, unix congela yt-dlp
+    /// (SIGSTOP); en Windows la pausa es «lógica»: el trabajo en curso
+    /// termina y ninguno nuevo empieza mientras dure la pausa. Sin
+    /// descarga activa, la tecla alterna la pausa de la cola.
     fn toggle_pause(&mut self) {
-        if !crate::process_ctl::pause_soportada() {
-            self.set_notice(plain_notice(
-                "Esta plataforma no puede pausar descargas · Ctrl+X cancela.",
-            ));
-            return;
-        }
-        if self.queue.resume_paused().is_some() {
-            self.set_notice(plain_notice("Reanudando la descarga…"));
-            return;
-        }
-        if self.queue.pause_active() {
-            self.set_notice(plain_notice("Pausando la descarga…"));
-        } else {
-            self.set_notice(plain_notice("No hay ninguna descarga que pausar."));
+        match self
+            .queue
+            .toggle_pause(crate::process_ctl::pause_soportada())
+        {
+            PauseOutcome::Resumed => {
+                // por si quedaba además una pausa de cola pedida
+                self.queue.soltar_pausa();
+                self.set_notice(plain_notice("Reanudando la descarga…"));
+                self.start_next();
+            }
+            PauseOutcome::PauseRequested { soft: false } => {
+                self.set_notice(plain_notice("Pausando la descarga…"));
+            }
+            PauseOutcome::PauseRequested { soft: true } => {
+                self.set_notice(plain_notice(
+                    "Pausa pedida: terminará el trabajo en curso y la cola espera · Ctrl+P reanuda.",
+                ));
+            }
+            PauseOutcome::QueuePaused { active: true } => {
+                self.set_notice(plain_notice("Cola en pausa · Ctrl+P la reanuda."));
+            }
+            PauseOutcome::QueuePaused { active: false } => {
+                self.set_notice(plain_notice("Cola reanudada."));
+                self.start_next();
+            }
         }
     }
 
@@ -809,8 +845,20 @@ impl UiState {
                 self.clear_finished();
                 return;
             }
+            KeyCode::Char('?') if !ctrl && (alt || !self.caja_con_texto()) => {
+                // con texto a medio escribir, '?' se escribe en la caja a
+                // pelo (las URLs van llenas de ?); Alt+? abre la ayuda igual
+                self.help_visible = !self.help_visible;
+                self.help_scroll = 0;
+                return;
+            }
             KeyCode::Esc => {
-                self.dismiss();
+                if self.help_visible {
+                    self.help_visible = false;
+                    self.help_scroll = 0;
+                } else {
+                    self.dismiss();
+                }
                 return;
             }
             _ => {}
@@ -823,6 +871,19 @@ impl UiState {
                     KeyCode::Char('f') => self.move_cursor_word_right(),
                     _ => {}
                 }
+            }
+            return;
+        }
+
+        if self.help_visible {
+            // con la ayuda abierta, las flechas desplazan su texto
+            match key.code {
+                KeyCode::Down => {
+                    let tope = self.help_lines().len().saturating_sub(1);
+                    self.help_scroll = (self.help_scroll + 1).min(tope);
+                }
+                KeyCode::Up => self.help_scroll = self.help_scroll.saturating_sub(1),
+                _ => {}
             }
             return;
         }
@@ -1115,10 +1176,13 @@ impl UiState {
             ("Esc", "Limpiar"),
             ("Ctrl+X", "Cancelar"),
         ];
-        // Ctrl+P solo aparece cuando hay algo que pausar o reanudar (y solo
-        // donde existe la parada de procesos: no en Windows).
-        if crate::process_ctl::pause_soportada() && self.queue.active().is_some() {
+        // Ctrl+P aparece cuando hay algo que pausar o reanudar: descarga
+        // activa (congelación real en unix, «lógica» en Windows) o una
+        // pausa de cola pendiente.
+        if self.queue.active().is_some() {
             bindings.push(("Ctrl+P", "Pausa"));
+        } else if self.queue.pausa_pedida_activa() {
+            bindings.push(("Ctrl+P", "Reanudar cola"));
         }
         bindings.push(("Ctrl+R", "Reintentar"));
         bindings.push(("Ctrl+W", "Limpiar cola"));
@@ -1165,6 +1229,121 @@ impl UiState {
         let editing = truncate_spans(spans, width);
 
         vec![actions, editing]
+    }
+
+    /// ¿El teclado está escribiendo texto en la caja? Mientras haya texto,
+    /// la tecla '?' pertenece a la caja (las URLs van llenas de interrogantes).
+    fn caja_con_texto(&self) -> bool {
+        self.focus == Focus::Input && !self.input.is_empty()
+    }
+
+    /// Reescribe las líneas para pintarlas: con --ascii cambia los glifos
+    /// que las terminales simples no dibujan. Solo aquí se convierte; el
+    /// texto interno (avisos, historial, pruebas) conserva su forma plena.
+    fn paint(&self, lines: Vec<Line<'static>>) -> Vec<Line<'static>> {
+        if !self.ascii {
+            return lines;
+        }
+        lines
+            .into_iter()
+            .map(|line| {
+                Line::from(
+                    line.spans
+                        .into_iter()
+                        .map(|span| Span::styled(ascii_text(&span.content), span.style))
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect()
+    }
+
+    /// Contenido de la ayuda superpuesta (la dibuja `render_help`).
+    fn help_lines(&self) -> Vec<Line<'static>> {
+        let header = |text: &'static str| {
+            Line::from(Span::styled(
+                text.to_string(),
+                Style::new().fg(CYAN).add_modifier(Modifier::BOLD),
+            ))
+        };
+        let row = |keys: &'static str, que: &'static str| {
+            Line::from(vec![
+                Span::styled(
+                    format!("{keys:<11}"),
+                    Style::new().fg(CYAN).add_modifier(Modifier::BOLD),
+                ),
+                Span::raw(que.to_string()),
+            ])
+        };
+        vec![
+            header("TECLAS GLOBALES"),
+            row("Ctrl+Q/C", "salir"),
+            row("Ctrl+X", "cancelar la descarga o el trabajo en cola"),
+            row("Ctrl+P", "pausar/reanudar (sin señales de parada, pausa lógica: termina la actual y la cola espera)"),
+            row("Ctrl+R", "reintentar los fallidos o cancelados"),
+            row("Ctrl+W", "quitar los terminados de la cola"),
+            row("Ctrl+O", "abrir la carpeta de música"),
+            row("Ctrl+L", "saltar a la caja de entrada"),
+            row("Esc", "limpiar la caja; cierra la lista y esta ayuda"),
+            row("?", "esta ayuda (caja vacía; Alt+? siempre)"),
+            Line::raw(""),
+            header("LA CAJA"),
+            row("Enter", "descarga los enlaces (o varios, separados por espacios) o busca"),
+            row("Ctrl+A/E", "inicio / fin de línea"),
+            row("Ctrl+K/U", "cortar al final / al inicio"),
+            row("Alt+B/F", "saltar una palabra"),
+            Line::raw(""),
+            header("LA LISTA DE RESULTADOS"),
+            row("↑ ↓", "elegir · Enter añade a la cola · escribir vuelve a la caja"),
+            Line::raw(""),
+            header("FUERA DEL PROGRAMA"),
+            Line::raw("synget --doctor          comprobar yt-dlp, ffmpeg y permisos"),
+            Line::raw("synget --doctor --json el mismo informe para scripts"),
+            Line::raw("synget --generate-completion bash   completado para tu shell"),
+            Line::raw("config: ~/.config/synget/config.toml (mira config.example.toml)"),
+            Line::raw("estado: ~/.config/synget/estado.toml · historial.jsonl"),
+            Line::raw(""),
+            Line::from(Span::styled(
+                format!(
+                    "synget {} · usa yt-dlp y ffmpeg como dependencias externas",
+                    crate::VERSION
+                ),
+                Style::new().fg(DIM),
+            )),
+        ]
+    }
+
+    /// Dibuja la ayuda como recuadro centrado que tapa el cuerpo.
+    fn render_help(&self, frame: &mut Frame) {
+        let area = frame.area();
+        let lines = self.paint(self.help_lines());
+        let ancho = area.width.saturating_sub(2).min(76);
+        let alto = area.height.saturating_sub(2).min(24);
+        let popup = Rect::new(
+            area.width.saturating_sub(ancho) / 2,
+            area.height.saturating_sub(alto) / 2,
+            ancho,
+            alto,
+        );
+        frame.render_widget(Clear, popup);
+        let borde = if self.ascii {
+            BORDE_ASCII
+        } else {
+            border::Set::default()
+        };
+        let visibles = (alto as usize).saturating_sub(2).min(lines.len());
+        let tope = lines.len().saturating_sub(visibles);
+        let scroll = self.help_scroll.min(tope);
+        frame.render_widget(
+            Paragraph::new(lines[scroll..scroll + visibles].to_vec())
+                .block(
+                    Block::bordered()
+                        .border_set(borde)
+                        .title(" Ayuda ")
+                        .title_bottom(format!("línea {} · Esc o ? cierran", scroll + 1)),
+                )
+                .style(Style::new().bg(PANEL)),
+            popup,
+        );
     }
 
     /// Construye la pantalla completa como líneas de texto.
@@ -1215,7 +1394,7 @@ impl UiState {
         }
         lines.extend(self.footer_lines(width));
         lines.truncate(height);
-        lines
+        self.paint(lines)
     }
 }
 
@@ -1231,6 +1410,9 @@ fn event_loop(
                 let area = frame.area();
                 let lines = state.build_screen(area.width as usize, area.height as usize);
                 frame.render_widget(Paragraph::new(lines).style(Style::new().bg(BG)), area);
+                if state.help_visible {
+                    state.render_help(frame);
+                }
             })
             .context("no pude dibujar la interfaz")?;
 
@@ -1261,13 +1443,14 @@ fn event_loop(
 
 /// Abre la interfaz con la configuración dada; `initial_query` se busca al
 /// empezar si no está vacía. Devuelve cuando el usuario sale (Ctrl+Q).
-pub fn run(config: &Config, initial_query: &str) -> Result<()> {
+pub fn run(config: &Config, initial_query: &str, ascii: bool) -> Result<()> {
     let downloader = Downloader::new(
         &config.music_dir,
         &config.format,
         &config.quality,
         &config.cookies_from_browser,
         config.retries,
+        &config.proxy,
     );
     let (event_tx, event_rx) = mpsc::channel();
     let (command_tx, command_rx) = mpsc::channel();
@@ -1365,6 +1548,9 @@ pub fn run(config: &Config, initial_query: &str) -> Result<()> {
             persist: config.persist,
             rutas,
             saved_snapshot,
+            help_visible: false,
+            help_scroll: 0,
+            ascii,
         };
         // Lo que quedó pendiente se lanza en el primer ciclo del bucle.
         state.start_next();
@@ -1405,7 +1591,7 @@ mod tests {
         let (command_tx, _command_rx) = mpsc::channel();
         UiState {
             queue,
-            downloader: Downloader::new("/tmp/musica", "mp3", "192", "", 3),
+            downloader: Downloader::new("/tmp/musica", "mp3", "192", "", 3, ""),
             music_dir_label: "~/Musica".to_string(),
             input: String::new(),
             cursor: 0,
@@ -1423,6 +1609,9 @@ mod tests {
             persist,
             rutas: RutasEstado::en(&dir),
             saved_snapshot: None,
+            help_visible: false,
+            help_scroll: 0,
+            ascii: false,
         }
     }
 
@@ -1712,11 +1901,27 @@ mod tests {
     }
 
     #[test]
+    fn la_pausa_de_cola_espera_a_que_se_reanude() {
+        let mut state = state_with(Queue::new());
+        // Ctrl+P sin nada activo: la cola queda en pausa
+        state.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
+        assert_eq!(state.notice_text(), "Cola en pausa · Ctrl+P la reanuda.");
+        // un enlace nuevo se encola pero no arranca con la pausa puesta
+        state.enqueue("https://youtu.be/aaa", "");
+        let id = state.queue.jobs()[0].id;
+        assert_eq!(state.queue.find(id).unwrap().status, JobStatus::Queued);
+        // Ctrl+P la suelta: el trabajo arranca solo
+        state.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
+        assert_eq!(state.notice_text(), "Cola reanudada.");
+        assert_eq!(state.queue.find(id).unwrap().status, JobStatus::Downloading);
+    }
+
+    #[test]
     fn cancelar_sobre_una_pausa_y_ctrl_p_sin_descarga() {
-        // sin descarga activa, Ctrl+P avisa y no hace nada
+        // sin descarga activa, Ctrl+P pone la cola en pausa
         let mut state = state_with(Queue::new());
         state.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
-        assert_eq!(state.notice_text(), "No hay ninguna descarga que pausar.");
+        assert_eq!(state.notice_text(), "Cola en pausa · Ctrl+P la reanuda.");
 
         // Ctrl+X sobre una pausa: cancela y queda como cancelada
         let mut state = state_with(Queue::new());

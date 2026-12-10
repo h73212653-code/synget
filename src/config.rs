@@ -19,18 +19,29 @@ pub const DEFAULT_MUSIC_DIR: &str = "~/Musica";
 pub const DEFAULT_FORMAT: &str = "mp3";
 pub const DEFAULT_QUALITY: &str = "192";
 pub const DEFAULT_COOKIES_FROM_BROWSER: &str = "";
+/// Proxy enviado a yt-dlp; vacío = conexión directa.
+pub const DEFAULT_PROXY: &str = "";
 /// La cola y el historial se guardan entre sesiones (v2.2.0).
 pub const DEFAULT_PERSIST: bool = true;
 /// Reintentos de red que yt-dlp hace por descarga (0-10).
 pub const DEFAULT_RETRIES: i64 = 3;
 /// Límites de `retries` para no pasar una locura a YouTube.
 pub const RETRIES_RANGE: std::ops::RangeInclusive<i64> = 0..=10;
+/// Esquemas de URL aceptados en `proxy`.
+pub const PROXY_SCHEMES: [&str; 5] = [
+    "http://",
+    "https://",
+    "socks4://",
+    "socks5://",
+    "socks5h://",
+];
 
-const KEYS: [&str; 6] = [
+const KEYS: [&str; 7] = [
     "music_dir",
     "format",
     "quality",
     "cookies_from_browser",
+    "proxy",
     "persist",
     "retries",
 ];
@@ -64,6 +75,8 @@ pub struct Config {
     pub format: String,
     pub quality: String,
     pub cookies_from_browser: String,
+    /// Proxy enviado a yt-dlp como `--proxy`; vacío = conexión directa.
+    pub proxy: String,
     /// Guardar la cola y el historial entre sesiones.
     pub persist: bool,
     /// Reintentos de red que yt-dlp hace por descarga.
@@ -146,6 +159,10 @@ fn default_table() -> Table {
         (
             "cookies_from_browser".to_string(),
             Value::String(DEFAULT_COOKIES_FROM_BROWSER.to_string()),
+        ),
+        (
+            "proxy".to_string(),
+            Value::String(DEFAULT_PROXY.to_string()),
         ),
         ("persist".to_string(), Value::Boolean(DEFAULT_PERSIST)),
         ("retries".to_string(), Value::Integer(DEFAULT_RETRIES)),
@@ -277,6 +294,12 @@ pub fn validate(data: &Table, origin: &str) -> Result<Config, ConfigError> {
             )));
         }
     };
+    let proxy = match data.get("proxy") {
+        None => String::new(),
+        Some(other) => {
+            validate_proxy(other).map_err(|err| ConfigError(format!("{origin}: {err}")))?
+        }
+    };
     let persist = validate_persist(&get("persist"))?;
     let retries = validate_retries(&get("retries"))?;
     Ok(Config {
@@ -284,10 +307,38 @@ pub fn validate(data: &Table, origin: &str) -> Result<Config, ConfigError> {
         format: fmt,
         quality,
         cookies_from_browser: cookies,
+        proxy,
         persist,
         retries,
         config_file: None,
     })
+}
+
+/// `proxy` admite vacío (conexión directa) o una URL con uno de los
+/// esquemas de [`PROXY_SCHEMES`]; eso es justo lo que entiende yt-dlp.
+pub fn validate_proxy(value: &Value) -> Result<String, ConfigError> {
+    let Value::String(raw) = value else {
+        return Err(ConfigError(format!(
+            "proxy debe ser un texto, se recibió {}",
+            describe_value(value)
+        )));
+    };
+    let text = raw.trim().to_string();
+    if text.is_empty() {
+        return Ok(String::new());
+    }
+    if text.chars().any(char::is_whitespace) {
+        return Err(ConfigError(format!(
+            "proxy {text:?} lleva espacios; usa p. ej. \"http://127.0.0.1:8080\""
+        )));
+    }
+    if !PROXY_SCHEMES.iter().any(|scheme| text.starts_with(scheme)) {
+        return Err(ConfigError(format!(
+            "proxy {text:?} necesita esquema; usa uno de: {}",
+            PROXY_SCHEMES.join(", ")
+        )));
+    }
+    Ok(text)
 }
 
 /// `persist` acepta booleano o texto («true»/«1»/«sí», «false»/«0»/«no»).
@@ -374,6 +425,7 @@ pub fn load_config(
         ("SYNGET_FORMAT", "format"),
         ("SYNGET_QUALITY", "quality"),
         ("SYNGET_COOKIES_FROM_BROWSER", "cookies_from_browser"),
+        ("SYNGET_PROXY", "proxy"),
         ("SYNGET_PERSIST", "persist"),
         ("SYNGET_RETRIES", "retries"),
     ];
@@ -402,6 +454,7 @@ pub struct CliOverrides {
     pub quality: Option<String>,
     pub output_dir: Option<String>,
     pub cookies_from_browser: Option<String>,
+    pub proxy: Option<String>,
 }
 
 /// Devuelve una copia de `config` con las opciones CLI aplicadas y validadas.
@@ -417,6 +470,7 @@ pub fn apply_cli(config: &Config, overrides: &CliOverrides) -> Result<Config, Co
         "cookies_from_browser".to_string(),
         Value::String(config.cookies_from_browser.clone()),
     );
+    data.insert("proxy".to_string(), Value::String(config.proxy.clone()));
     // La CLI no tiene banderas para estas dos claves: se conservan tal cual.
     data.insert("persist".to_string(), Value::Boolean(config.persist));
     data.insert("retries".to_string(), Value::Integer(config.retries));
@@ -434,6 +488,9 @@ pub fn apply_cli(config: &Config, overrides: &CliOverrides) -> Result<Config, Co
             "cookies_from_browser".to_string(),
             Value::String(cookies.to_string()),
         );
+    }
+    if let Some(proxy) = overrides.proxy.as_deref() {
+        data.insert("proxy".to_string(), Value::String(proxy.to_string()));
     }
     let mut merged = validate(&data, "opciones de la CLI")?;
     merged.config_file = config.config_file.clone();
@@ -512,6 +569,42 @@ mod tests {
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].contains("zona_horaria"));
         assert!(warnings[0].contains("ignorada"));
+    }
+
+    #[test]
+    fn proxy_valida_y_recorta() {
+        assert_eq!(
+            validate_proxy(&Value::String(" http://127.0.0.1:8080 ".into())).unwrap(),
+            "http://127.0.0.1:8080"
+        );
+        assert_eq!(validate_proxy(&Value::String("  ".into())).unwrap(), "");
+        assert!(validate_proxy(&Value::String("socks5h://127.0.0.1:9050".into())).is_ok());
+        // sin esquema
+        let sin = validate_proxy(&Value::String("127.0.0.1:8080".into())).unwrap_err();
+        assert!(sin.to_string().contains("necesita esquema"));
+        // con espacios dentro
+        let espacios = validate_proxy(&Value::String("http://a b".into())).unwrap_err();
+        assert!(espacios.to_string().contains("lleva espacios"));
+        // tipo equivocado
+        let tipo = validate_proxy(&Value::Integer(5)).unwrap_err();
+        assert!(tipo.to_string().contains("proxy debe ser un texto"));
+
+        // desde el archivo de configuración y con el entorno por encima
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_config(dir.path(), "proxy = \"http://127.0.0.1:8080\"\n");
+        let (config, _) = load_config(Some(&path), &env_map(&[])).unwrap();
+        assert_eq!(config.proxy, "http://127.0.0.1:8080");
+        let env = env_map(&[("SYNGET_PROXY", "socks5://127.0.0.1:9050")]);
+        let (config, _) = load_config(Some(&path), &env).unwrap();
+        assert_eq!(config.proxy, "socks5://127.0.0.1:9050");
+        // sin proxy por defecto: conexión directa
+        let (config, _) =
+            load_config(Some(&dir.path().join("no-existe.toml")), &env_map(&[])).unwrap();
+        assert_eq!(config.proxy, "");
+        // el archivo con un proxy inválido da error claro
+        let malo = write_config(&dir.path().join("malo"), "proxy = \"127.0.0.1\"\n");
+        let error = load_config(Some(&malo), &env_map(&[])).unwrap_err();
+        assert!(error.to_string().contains("necesita esquema"));
     }
 
     #[test]
@@ -604,12 +697,14 @@ mod tests {
             quality: Some("0".to_string()),
             output_dir: Some("/tmp/salida-cli".to_string()),
             cookies_from_browser: Some("firefox".to_string()),
+            proxy: Some("http://127.0.0.1:8080".to_string()),
         };
         let merged = apply_cli(&config, &overrides).unwrap();
         assert_eq!(merged.format, "mp3");
         assert_eq!(merged.quality, "0");
         assert_eq!(merged.music_dir, PathBuf::from("/tmp/salida-cli"));
         assert_eq!(merged.cookies_from_browser, "firefox");
+        assert_eq!(merged.proxy, "http://127.0.0.1:8080");
         assert_eq!(merged.config_file, Some(path));
     }
 
@@ -620,6 +715,7 @@ mod tests {
             format: "mp3".to_string(),
             quality: "192".to_string(),
             cookies_from_browser: String::new(),
+            proxy: String::new(),
             persist: true,
             retries: 3,
             config_file: None,

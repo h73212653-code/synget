@@ -27,6 +27,10 @@ use crate::state::{self, RutasEstado};
 struct Datos {
     ytdlp: Option<String>,
     ytdlp_antigua: bool,
+    /// Archivo de configuración propio de yt-dlp (si el usuario tiene uno).
+    ytdlp_config: Option<PathBuf>,
+    /// Runtime de JavaScript que yt-dlp puede usar para descifrar YouTube.
+    js_runtime: Option<(&'static str, PathBuf)>,
     ffmpeg_ruta: Option<PathBuf>,
     ffmpeg_version: Option<String>,
     ffmpeg_error: Option<String>,
@@ -119,6 +123,41 @@ fn which(name: &str) -> Option<PathBuf> {
     None
 }
 
+/// Sitios donde yt-dlp leería su config.toml-equivalente (orden real: XDG
+/// primero, luego `~/.config/yt-dlp/config`). Versión inyectable para
+/// pruebas.
+fn yt_dlp_config_candidates(xdg: Option<&Path>, home: &Path) -> Vec<PathBuf> {
+    let por_defecto = home.join(".config").join("yt-dlp").join("config");
+    let mut rutas: Vec<PathBuf> = xdg
+        .map(|base| base.join("yt-dlp").join("config"))
+        .filter(|ruta| *ruta != por_defecto)
+        .into_iter()
+        .collect();
+    rutas.push(por_defecto);
+    rutas.into_iter().filter(|ruta| ruta.is_file()).collect()
+}
+
+/// Rutas de configuración de yt-dlp que existen ahora mismo.
+fn yt_dlp_config_existentes() -> Vec<PathBuf> {
+    let xdg = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|ruta| ruta.is_absolute());
+    dirs::home_dir()
+        .map(|home| yt_dlp_config_candidates(xdg.as_deref(), &home))
+        .unwrap_or_default()
+}
+
+/// ¿Hay un runtime de JavaScript que yt-dlp pueda usar para descifrar las
+/// firmas de YouTube? Prioridad como la de yt-dlp: deno antes que node.
+fn js_runtime_en_path() -> Option<(&'static str, PathBuf)> {
+    for nombre in ["deno", "node"] {
+        if let Some(ruta) = which(nombre) {
+            return Some((nombre, ruta));
+        }
+    }
+    None
+}
+
 /// Recorre todas las comprobaciones y acumula el informe.
 fn recoger() -> Datos {
     let rutas = RutasEstado::en(&config::state_dir());
@@ -132,6 +171,17 @@ fn recoger() -> Datos {
         failures += 1;
     }
     if ytdlp_antigua {
+        warnings += 1;
+    }
+
+    // configuración propia de yt-dlp: synget antepone sus opciones a la del
+    // usuario (las líneas de esta, p. ej. --js-runtimes, siguen valiendo).
+    let ytdlp_config = yt_dlp_config_existentes().into_iter().next();
+
+    // runtime de JavaScript: sin él yt-dlp puede perder formatos (solo
+    // molesta si yt-dlp está, que es cuando se va a usar)
+    let js_runtime = js_runtime_en_path();
+    if ytdlp.is_some() && js_runtime.is_none() {
         warnings += 1;
     }
 
@@ -200,6 +250,8 @@ fn recoger() -> Datos {
     Datos {
         ytdlp,
         ytdlp_antigua,
+        ytdlp_config,
+        js_runtime,
         ffmpeg_ruta,
         ffmpeg_version,
         ffmpeg_error,
@@ -321,6 +373,25 @@ fn render_humano(datos: &Datos) {
             );
         }
     }
+    match &datos.js_runtime {
+        Some((nombre, _)) => doctor.ok(&format!(
+            "runtime JavaScript para yt-dlp: {nombre} (descifra las firmas de YouTube)"
+        )),
+        // solo molesta si yt-dlp está (lo mismo que contabiliza `recoger`)
+        None if datos.ytdlp.is_some() => doctor.warn(
+            "no encuentro node ni deno en el PATH; sin runtime de JavaScript yt-dlp \
+             podría perder formatos en YouTube\n\
+             instala uno: pacman -S nodejs · apt install nodejs · dnf install nodejs",
+        ),
+        None => {}
+    }
+    if let Some(ruta) = &datos.ytdlp_config {
+        doctor.ok(&format!(
+            "yt-dlp usa también tu configuración ({}): synget antepone sus opciones \
+             a las tuyas, así que conviven bien",
+            acortar_home(ruta)
+        ));
+    }
 
     doctor.section("FFmpeg");
     match (
@@ -374,7 +445,7 @@ fn render_humano(datos: &Datos) {
     }
     if let Some(config) = &datos.config {
         doctor.ok(&format!(
-            "music_dir={} · format={} · quality={} · cookies_from_browser={}",
+            "music_dir={} · format={} · quality={} · cookies_from_browser={} · proxy={}",
             config.music_dir.display(),
             config.format,
             config.quality,
@@ -382,6 +453,11 @@ fn render_humano(datos: &Datos) {
                 "(vacío)"
             } else {
                 &config.cookies_from_browser
+            },
+            if config.proxy.is_empty() {
+                "(directo)"
+            } else {
+                &config.proxy
             }
         ));
     }
@@ -477,6 +553,11 @@ fn render_json(datos: &Datos) -> String {
             "instalado": datos.ytdlp.is_some(),
             "version": datos.ytdlp,
             "antigua": datos.ytdlp_antigua,
+            "config_archivo": datos.ytdlp_config.as_ref().map(|ruta| acortar_home(ruta)),
+        },
+        "runtime_js": {
+            "nombre": datos.js_runtime.as_ref().map(|(nombre, _)| (*nombre).to_string()),
+            "ruta": datos.js_runtime.as_ref().map(|(_, ruta)| acortar_home(ruta)),
         },
         "ffmpeg": {
             "instalado": datos.ffmpeg_ruta.is_some(),
@@ -496,6 +577,7 @@ fn render_json(datos: &Datos) -> String {
             "retries": config.map(|config| config.retries),
             "cookies_from_browser": config
                 .map(|config| config.cookies_from_browser.clone()),
+            "proxy": config.map(|config| config.proxy.clone()),
         },
         "carpeta": datos.carpeta.as_ref().map(|carpeta| json!({
             "existe": carpeta.existe,
@@ -538,6 +620,38 @@ pub fn music_dir_of(config: &Config) -> &Path {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn candidatos_de_config_de_yt_dlp() {
+        let dir = tempfile::tempdir().unwrap();
+        let xdg = dir.path().join("xdg");
+        let home = dir.path().join("home");
+        // sin archivos, ninguno cuenta
+        assert!(yt_dlp_config_candidates(Some(&xdg), &home).is_empty());
+        // existe el de XDG: es el único reportado (home aún no tiene)
+        let ruta_xdg = xdg.join("yt-dlp").join("config");
+        std::fs::create_dir_all(ruta_xdg.parent().unwrap()).unwrap();
+        std::fs::write(&ruta_xdg, "--js-runtimes node\n").unwrap();
+        assert_eq!(
+            yt_dlp_config_candidates(Some(&xdg), &home),
+            vec![ruta_xdg.clone()]
+        );
+        // existe también el predeterminado: los dos, XDG primero
+        let ruta_home = home.join(".config").join("yt-dlp").join("config");
+        std::fs::create_dir_all(ruta_home.parent().unwrap()).unwrap();
+        std::fs::write(&ruta_home, "").unwrap();
+        let rutas = yt_dlp_config_candidates(Some(&xdg), &home);
+        assert_eq!(rutas, vec![ruta_xdg, ruta_home]);
+    }
+
+    #[test]
+    fn el_runtime_js_no_inventa_rutas() {
+        // el entorno manda: si lo encuentra, debe ser un binario de verdad
+        if let Some((nombre, ruta)) = js_runtime_en_path() {
+            assert!(matches!(nombre, "deno" | "node"), "{nombre}");
+            assert!(ruta.is_file(), "{ruta:?}");
+        }
+    }
 
     #[test]
     fn el_home_se_colapsa_a_tilde() {

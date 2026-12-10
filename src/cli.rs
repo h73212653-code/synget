@@ -25,6 +25,8 @@ ejemplos:
   synget --doctor                 comprueba tu entorno y la configuración
   synget --doctor --json          informe técnico para scripts
   synget --generate-completion bash   completado para tu shell
+  synget --proxy socks5://127.0.0.1:9050   sale por tu proxy
+  synget --ascii                  interfaz sin glifos Unicode
 
 configuración: $XDG_CONFIG_HOME/synget/config.toml
 (o ~/.config/synget/config.toml); orden de prioridad:
@@ -62,6 +64,15 @@ struct Cli {
     /// usa las cookies de tu navegador (firefox, chrome…) si YouTube pide verificación
     #[arg(long = "cookies-from-browser", value_name = "BROWSER")]
     cookies_from_browser: Option<String>,
+
+    /// envía el tráfico de yt-dlp por este proxy (http://, https://, socks5://…)
+    #[arg(long = "proxy", value_name = "URL")]
+    proxy: Option<String>,
+
+    /// interfaz sin glifos Unicode (barras con # y -, cuadros con +): para
+    /// terminales simples o con fuentes limitadas
+    #[arg(long = "ascii", action = ArgAction::SetTrue)]
+    ascii: bool,
 
     /// comprueba yt-dlp, ffmpeg, configuración y permisos, y sal
     #[arg(long = "doctor", action = ArgAction::SetTrue)]
@@ -108,6 +119,7 @@ fn download_cli(urls: &[String], config: &config::Config) -> i32 {
         &config.quality,
         &config.cookies_from_browser,
         config.retries,
+        &config.proxy,
     );
 
     let total = urls.len();
@@ -218,6 +230,7 @@ pub fn main() -> i32 {
         quality: cli.quality.clone(),
         output_dir: cli.output_dir.clone(),
         cookies_from_browser: cli.cookies_from_browser.clone(),
+        proxy: cli.proxy.clone(),
     };
     let config = match config::apply_cli(&config, &overrides) {
         Ok(config) => config,
@@ -233,7 +246,7 @@ pub fn main() -> i32 {
     }
 
     let initial_query = cli.query.join(" ");
-    if let Err(err) = crate::app::run(&config, &initial_query) {
+    if let Err(err) = crate::app::run(&config, &initial_query, cli.ascii) {
         eprintln!("Error: {err}");
         return 1;
     }
@@ -270,6 +283,9 @@ mod tests {
             "/tmp/x",
             "--cookies-from-browser",
             "firefox",
+            "--proxy",
+            "http://127.0.0.1:8080",
+            "--ascii",
             "https://youtu.be/abc",
         ])
         .unwrap();
@@ -277,6 +293,8 @@ mod tests {
         assert_eq!(cli.quality.as_deref(), Some("128"));
         assert_eq!(cli.output_dir.as_deref(), Some("/tmp/x"));
         assert_eq!(cli.cookies_from_browser.as_deref(), Some("firefox"));
+        assert_eq!(cli.proxy.as_deref(), Some("http://127.0.0.1:8080"));
+        assert!(cli.ascii);
         assert_eq!(cli.query, vec!["https://youtu.be/abc".to_string()]);
         assert!(!cli.doctor);
     }

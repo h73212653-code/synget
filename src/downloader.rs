@@ -9,7 +9,9 @@
 //!
 //! La cancelación (`Ctrl+X`) mata el grupo entero (yt-dlp + ffmpeg): es lo
 //! más fiable porque yt-dlp puede estar en plena conversión. La pausa
-//! (`Ctrl+P`) lo detiene con SIGSTOP y lo continúa con SIGCONT.
+//! (`Ctrl+P`) lo detiene con SIGSTOP y lo continúa con SIGCONT donde hay
+//! señales de parada; donde no las hay (Windows) la pausa es «lógica» y
+//! actúa sobre la cola, no sobre el proceso.
 //!
 //! El control del proceso vive en [`crate::process_ctl`]: cada descarga se
 //! lanza en su propio grupo de procesos (unix) o job object (Windows), sin
@@ -266,6 +268,8 @@ pub struct Downloader {
     pub cookies_from_browser: String,
     /// Reintentos por archivo y por fragmento (config `retries`, 0-10).
     pub retries: i64,
+    /// Proxy para yt-dlp (`--proxy URL`), vacío = sin proxy.
+    pub proxy: String,
 }
 
 impl Downloader {
@@ -275,6 +279,7 @@ impl Downloader {
         quality: impl Into<String>,
         cookies_from_browser: impl Into<String>,
         retries: i64,
+        proxy: impl Into<String>,
     ) -> Self {
         Downloader {
             outdir: outdir.into(),
@@ -282,6 +287,7 @@ impl Downloader {
             quality: quality.into(),
             cookies_from_browser: cookies_from_browser.into(),
             retries,
+            proxy: proxy.into(),
         }
     }
 
@@ -295,6 +301,11 @@ impl Downloader {
         if !self.cookies_from_browser.is_empty() {
             args.push("--cookies-from-browser".to_string());
             args.push(self.cookies_from_browser.clone());
+        }
+        if !self.proxy.is_empty() {
+            // sirve para la descarga y para la búsqueda (ambas usan base_args)
+            args.push("--proxy".to_string());
+            args.push(self.proxy.clone());
         }
         args
     }
@@ -380,7 +391,9 @@ impl Downloader {
     ///   se llama a `on_paused` (la interfaz confirma el estado «pausada»);
     ///   al desmarcarse el grupo continúa con SIGCONT, sin relanzar nada.
     ///   En plataformas sin parada de procesos (Windows) [`process_ctl::
-    ///   pause_soportada`] es `false` y la interfaz nunca marca la pausa.
+    ///   pause_soportada`] es `false`: el supervisor no toca el proceso y
+    ///   la pausa la gestiona la interfaz como «lógica» (la cola no
+    ///   arranca trabajos nuevos mientras dure).
     ///
     /// La lectura de stdout pasa por un canal con temporizador: aunque
     /// yt-dlp calle (o quede detenido), el bucle comprueba las banderas
@@ -484,8 +497,11 @@ impl Downloader {
             }
 
             // Pausar / reanudar (Ctrl+P): SIGSTOP y SIGCONT sobre el grupo.
+            // Donde no hay señales de parada (Windows) la bandera la gestiona
+            // la cola (pausa «lógica»): no hay nada que congelar y el
+            // trabajo en curso sigue hasta terminar.
             let paused = pause.load(Ordering::Relaxed);
-            if paused && !stopped {
+            if paused && !stopped && process_ctl::pause_soportada() {
                 grupo.detener();
                 stopped = true;
                 on_paused();
@@ -616,7 +632,7 @@ mod tests {
 
     #[test]
     fn argumentos_de_descarga_completos() {
-        let downloader = Downloader::new("/tmp/musica", "mp3", "192", "", 3);
+        let downloader = Downloader::new("/tmp/musica", "mp3", "192", "", 3, "");
         let args = downloader.download_args("https://youtu.be/x");
         let joined = args.join(" ");
         assert!(args.starts_with(&["--no-playlist".to_string()]));
@@ -633,7 +649,7 @@ mod tests {
     #[test]
     fn reintentos_configurables() {
         // los reintentos de config van a yt-dlp (archivo y fragmentos)
-        let downloader = Downloader::new("/tmp/musica", "mp3", "192", "", 7);
+        let downloader = Downloader::new("/tmp/musica", "mp3", "192", "", 7, "");
         let args = downloader.download_args("https://youtu.be/x");
         let position = args
             .iter()
@@ -649,13 +665,28 @@ mod tests {
 
     #[test]
     fn cookies_se_pasan_a_yt_dlp() {
-        let downloader = Downloader::new("/tmp/musica", "mp3", "192", "firefox", 3);
+        let downloader = Downloader::new("/tmp/musica", "mp3", "192", "firefox", 3, "");
         let args = downloader.download_args("https://youtu.be/x");
         let position = args
             .iter()
             .position(|arg| arg == "--cookies-from-browser")
             .expect("debe pasar cookies");
         assert_eq!(args[position + 1], "firefox");
+    }
+
+    #[test]
+    fn proxy_se_pasa_a_yt_dlp() {
+        // vacío: no se añade nada
+        let args = Downloader::new("/tmp/m", "mp3", "192", "", 3, "").download_args("u");
+        assert!(!args.iter().any(|arg| arg == "--proxy"));
+        // con proxy: viaja a la descarga (y a la búsqueda, misma base)
+        let args = Downloader::new("/tmp/m", "mp3", "192", "", 3, "socks5://127.0.0.1:9050")
+            .download_args("u");
+        let position = args
+            .iter()
+            .position(|arg| arg == "--proxy")
+            .expect("debe pasar --proxy");
+        assert_eq!(args[position + 1], "socks5://127.0.0.1:9050");
     }
 
     #[test]

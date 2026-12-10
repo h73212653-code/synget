@@ -62,6 +62,10 @@ pub struct Job {
     /// Bandera de pausa (Ctrl+P): el hilo detiene yt-dlp y el trabajo
     /// vuelve a [`JobStatus::Paused`].
     pub pause: Arc<AtomicBool>,
+    /// Progreso (%) en el momento de pedir la pausa. En unix no hace falta
+    /// (el proceso se congela de verdad); en Windows la pausa es «lógica» y
+    /// el aviso recuerda dónde se quedó.
+    pub pause_at: Option<f64>,
 }
 
 /// Resultado de pedir una cancelación (Ctrl+X).
@@ -75,9 +79,29 @@ pub enum CancelOutcome {
     Nothing,
 }
 
+/// Resultado de pedir Ctrl+P (`Queue::toggle_pause`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PauseOutcome {
+    /// La pausa (confirmada o solo pedida) quedó deshecha: en unix el hilo
+    /// de descarga reanuda el proceso congelado; si hay trabajos en cola,
+    /// la interfaz debe intentar arrancar uno.
+    Resumed,
+    /// Se pidió pausar el trabajo activo. `soft == true` significa que la
+    /// plataforma no puede congelar el proceso (Windows): la descarga en
+    /// curso seguirá hasta terminar y la cola no arrancará ninguna nueva.
+    PauseRequested { soft: bool },
+    /// No había descarga activa: se alternó la pausa de la cola; `active`
+    /// es su nuevo valor.
+    QueuePaused { active: bool },
+}
+
 pub struct Queue {
     jobs: Vec<Job>,
     next_id: usize,
+    /// Pausa de cola pedida con Ctrl+P: sin descarga activa deja todo en
+    /// pausa; en Windows (sin SIGSTOP) además retiene el arranque del
+    /// siguiente trabajo cuando el actual termine.
+    pausa_pedida: AtomicBool,
 }
 
 impl Default for Queue {
@@ -91,6 +115,7 @@ impl Queue {
         Queue {
             jobs: Vec::new(),
             next_id: 1,
+            pausa_pedida: AtomicBool::new(false),
         }
     }
 
@@ -157,6 +182,7 @@ impl Queue {
             cancel_requested: false,
             cancel: Arc::new(AtomicBool::new(false)),
             pause: Arc::new(AtomicBool::new(false)),
+            pause_at: None,
         });
         Some(id)
     }
@@ -257,6 +283,56 @@ impl Queue {
         Some(id)
     }
 
+    /// Ctrl+P. Con descarga activa pide la pausa: en unix el hilo de
+    /// descarga congela el grupo con SIGSTOP (pausa real); en Windows no se
+    /// puede congelar nada y la pausa es «lógica» ([`PauseOutcome::PauseRequested`]
+    /// con `soft: true`): el trabajo en curso sigue hasta terminar y la
+    /// cola no arrancará ninguno nuevo. Si la bandera de pausa ya estaba
+    /// puesta —pedida y aún no confirmada, o nunca confirmable— el segundo
+    /// Ctrl+P la suelta y eso cuenta como reanudar.
+    ///
+    /// Sin descarga activa, la tecla alterna la pausa de la cola.
+    ///
+    /// `soportada` llega de [`crate::process_ctl::pause_soportada`]: este
+    /// módulo no conoce plataformas, se lo cuenta quien llama.
+    pub fn toggle_pause(&mut self, soportada: bool) -> PauseOutcome {
+        if self.resume_paused().is_some() {
+            return PauseOutcome::Resumed;
+        }
+        if let Some(id) = self.active() {
+            if let Some(job) = self.find_mut(id) {
+                if job.pause.swap(false, Ordering::Relaxed) {
+                    // Pausa pedida y aún no atendida (o que en plataformas
+                    // sin SIGSTOP nunca atendería): Ctrl+P la deshecha.
+                    self.pausa_pedida.store(false, Ordering::Relaxed);
+                    return PauseOutcome::Resumed;
+                }
+                job.pause.store(true, Ordering::Relaxed);
+                if !soportada {
+                    job.pause_at = Some(job.percent.clamp(0.0, 100.0));
+                    self.pausa_pedida.store(true, Ordering::Relaxed);
+                    return PauseOutcome::PauseRequested { soft: true };
+                }
+                return PauseOutcome::PauseRequested { soft: false };
+            }
+        }
+        let nueva = !self.pausa_pedida.load(Ordering::Relaxed);
+        self.pausa_pedida.store(nueva, Ordering::Relaxed);
+        PauseOutcome::QueuePaused { active: nueva }
+    }
+
+    /// ¿Está activa el flag de pausa de cola? Mientras esté, la interfaz no
+    /// arranca trabajos nuevos (`UiState::start_next` lo comprueba).
+    pub fn pausa_pedida_activa(&self) -> bool {
+        self.pausa_pedida.load(Ordering::Relaxed)
+    }
+
+    /// Suelta la pausa de cola sin más (Ctrl+P sobre trabajos ya reanudados:
+    /// quedaría el flag colgado y la cola no arrancaría).
+    pub fn soltar_pausa(&self) {
+        self.pausa_pedida.store(false, Ordering::Relaxed);
+    }
+
     /// La interfaz confirma que yt-dlp quedó detenido (SIGSTOP enviado).
     /// La bandera de pausa SE QUEDA ACTIVADA: el bucle de descargas la ve
     /// cada 100 ms y si la limpiara aquí mandaría SIGCONT al instante. Se
@@ -329,6 +405,8 @@ impl Queue {
             job.path = Some(path);
             job.percent = 100.0;
             job.error.clear();
+            // estado terminal: la bandera de pausa ya no significa nada
+            job.pause.store(false, Ordering::Relaxed);
         }
     }
 
@@ -336,6 +414,7 @@ impl Queue {
         if let Some(job) = self.find_mut(id) {
             job.status = JobStatus::Error;
             job.error = error;
+            job.pause.store(false, Ordering::Relaxed);
         }
     }
 
@@ -343,6 +422,8 @@ impl Queue {
         if let Some(job) = self.find_mut(id) {
             job.status = JobStatus::Cancelled;
             job.cancel_requested = false;
+            // una cancelación zanja cualquier pausa pedida sobre el trabajo
+            job.pause.store(false, Ordering::Relaxed);
         }
     }
 
@@ -378,6 +459,85 @@ mod tests {
         queue.set_done(id, "/tmp/aaa.mp3".into());
         // ya terminado: volver a pegarlo genera un trabajo nuevo
         assert_eq!(queue.enqueue("https://youtu.be/aaa", ""), Some(2));
+    }
+
+    #[test]
+    fn la_pausa_de_cola_se_alternar_con_ctrl_p() {
+        // (el bloqueo del arranque mientras hay pausa lo ejerce la interfaz
+        // consultando pausa_pedida_activa; ver pruebas de app.rs)
+        let mut queue = Queue::new();
+        assert!(!queue.pausa_pedida_activa());
+        assert_eq!(
+            queue.toggle_pause(true),
+            PauseOutcome::QueuePaused { active: true }
+        );
+        assert!(queue.pausa_pedida_activa());
+        assert_eq!(
+            queue.toggle_pause(true),
+            PauseOutcome::QueuePaused { active: false }
+        );
+        assert!(!queue.pausa_pedida_activa());
+        // soltar_pausa es idempotente: repetir el «reanudar» de un trabajo
+        // suelto no deja el flag colgado ni lo cambia una vez suelto
+        queue.toggle_pause(true);
+        queue.soltar_pausa();
+        queue.soltar_pausa();
+        assert!(!queue.pausa_pedida_activa());
+    }
+
+    #[test]
+    fn pausa_del_activo_segun_se_pueda_congelar() {
+        // unix (con SIGSTOP): pide pausa y deja la cola desbloqueada — el
+        // supervisor congelará el proceso; el aviso de «pausada» llega
+        // después con set_paused.
+        let mut queue = Queue::new();
+        queue.enqueue("https://youtu.be/aaa", "");
+        let id = queue.start_next().unwrap();
+        assert_eq!(
+            queue.toggle_pause(true),
+            PauseOutcome::PauseRequested { soft: false }
+        );
+        assert!(queue.find(id).unwrap().pause.load(Ordering::Relaxed));
+        assert!(!queue.pausa_pedida_activa());
+        // Ctrl+P otra vez sobre la pausa ya confirmada: reanudar
+        queue.set_paused(id);
+        assert_eq!(queue.toggle_pause(true), PauseOutcome::Resumed);
+        assert_eq!(queue.find(id).unwrap().status, JobStatus::Downloading);
+        assert!(!queue.find(id).unwrap().pause.load(Ordering::Relaxed));
+
+        // Windows (sin SIGSTOP): pausa «lógica», se anota el progreso
+        let mut queue = Queue::new();
+        queue.enqueue("https://youtu.be/aaa", "");
+        let id = queue.start_next().unwrap();
+        queue.apply_progress(id, "T", 42.0, "", "");
+        assert_eq!(
+            queue.toggle_pause(false),
+            PauseOutcome::PauseRequested { soft: true }
+        );
+        assert_eq!(queue.find(id).unwrap().pause_at, Some(42.0));
+        // el trabajo en curso no se puede congelar; Ctrl+P lo suelta todo
+        assert_eq!(queue.toggle_pause(false), PauseOutcome::Resumed);
+        assert!(!queue.pausa_pedida_activa());
+        assert!(!queue.find(id).unwrap().pause.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn los_estados_terminales_limpian_la_pausa() {
+        // una pausa pedida sobre el activo que luego termina o se cancela
+        // no debe dejar banderas colgadas
+        let mut queue = Queue::new();
+        queue.enqueue("https://youtu.be/aaa", "");
+        let id = queue.start_next().unwrap();
+        queue.toggle_pause(true);
+        queue.set_done(id, "/tmp/aaa.mp3".into());
+        assert!(!queue.find(id).unwrap().pause.load(Ordering::Relaxed));
+
+        let mut queue = Queue::new();
+        queue.enqueue("https://youtu.be/bbb", "");
+        let id = queue.start_next().unwrap();
+        queue.toggle_pause(true);
+        queue.set_cancelled(id);
+        assert!(!queue.find(id).unwrap().pause.load(Ordering::Relaxed));
     }
 
     #[test]
@@ -588,6 +748,7 @@ mod tests {
             cancel_requested: false,
             cancel: Arc::new(AtomicBool::new(false)),
             pause: Arc::new(AtomicBool::new(false)),
+            pause_at: None,
         };
         queue.restore(job);
         assert_eq!(queue.next_id(), 8);

@@ -156,6 +156,59 @@ impl Grupo {
     }
 }
 
+/// Abre `ruta` con el explorador de archivos nativo y no espera a que
+/// termine. Devuelve `Err` solo si ningún explorador arranca; la interfaz
+/// lo convierte en un aviso, nunca en pánico.
+pub fn abrir_carpeta(ruta: &std::path::Path) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        // xdg-open es el estándar freedesktop; gio (GLib) como respaldo
+        let intento = Command::new("xdg-open")
+            .arg(ruta)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+        match intento {
+            Ok(_) => Ok(()),
+            Err(error_xdg) => Command::new("gio")
+                .arg("open")
+                .arg(ruta)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .map(|_| ())
+                .map_err(|_| error_xdg),
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .arg(ruta)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map(|_| ())
+    }
+    #[cfg(windows)]
+    {
+        // `cmd /c start "" "carpeta"`: el título vacío es obligatorio o
+        // start se come la primera comilla como título de la ventana
+        Command::new("cmd")
+            .args(["/C", "start", "", &ruta.to_string_lossy()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map(|_| ())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        let _ = ruta;
+        Err(io::Error::other(
+            "sin explorador de archivos conocido en esta plataforma",
+        ))
+    }
+}
+
 /// Crea el job object de Windows con `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
 /// Devuelve su handle nativo (`HANDLE`, un puntero opaco).
 #[cfg(windows)]
@@ -304,5 +357,16 @@ mod tests {
 
         grupo.matar(true);
         let _ = sh.wait();
+    }
+
+    #[test]
+    fn abrir_carpeta_no_falla_en_silencio() {
+        // Ctrl+O: sin explorador instalado (típico en contenedores de CI)
+        // debe devolver un error con texto, nunca quedarse colgado ni panicar
+        let dir = tempfile::tempdir().unwrap();
+        match abrir_carpeta(dir.path()) {
+            Ok(()) => {}
+            Err(err) => assert!(!err.to_string().is_empty()),
+        }
     }
 }

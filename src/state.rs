@@ -139,6 +139,7 @@ impl GuardadoJob {
             cancel_requested: false,
             cancel: Arc::new(AtomicBool::new(false)),
             pause: Arc::new(AtomicBool::new(false)),
+            pause_at: None,
         }
     }
 }
@@ -392,6 +393,7 @@ mod tests {
             cancel_requested: false,
             cancel: Arc::new(AtomicBool::new(false)),
             pause: Arc::new(AtomicBool::new(false)),
+            pause_at: None,
         }
     }
 
